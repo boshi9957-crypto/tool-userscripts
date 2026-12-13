@@ -1,7 +1,10 @@
+// @author       RB
+// @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E9%AB%98%E4%BA%AE.user.js
+// @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E9%AB%98%E4%BA%AE.user.js
 // ==UserScript==
 // @name        网页数据高亮对比助手（白名单版）
 // @namespace   https://rb-highlighter.local/
-// @version     2.0
+// @version     2.0.1
 // @description 仅对白名单网站/页面位置生效的零DOM侵入多词高亮与跨页对比工具，原生支持空格直接拆分多个关键词
 // @match       http://*/*
 // @match       https://*/*

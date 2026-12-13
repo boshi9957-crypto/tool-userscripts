@@ -11,7 +11,7 @@ Tampermonkey 实用油猴脚本合集
 
 ## 一、一键安装脚本（先做下面第 1、2 步，再点这里）
 
-- 👉 **[点这里一键安装：RB 抢单助手 3.3（温柔防风控版）](https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%953.3.user.js)**
+- 👉 **[点这里一键安装：RB 抢单助手 3.3（温柔防风控版）](https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js)**
 - 👉 **[点这里一键安装：网页数据高亮对比助手 2.0](https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E9%AB%98%E4%BA%AE.user.js)**
 
 ---

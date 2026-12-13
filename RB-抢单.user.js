@@ -1,7 +1,7 @@
+// ==UserScript==
 // @author       RB
 // @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
 // @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
-// ==UserScript==
 // @name        RB 抢单助手（白名单温柔版）
 // @namespace   https://rb-grab-gentle.local/
 // @version     3.3.1

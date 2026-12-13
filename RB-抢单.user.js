@@ -1,7 +1,10 @@
+// @author       RB
+// @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
+// @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
 // ==UserScript==
 // @name        RB 抢单助手（白名单温柔版）
 // @namespace   https://rb-grab-gentle.local/
-// @version     3.3
+// @version     3.3.1
 // @description 严格白名单生效（支持锁定单个页面位置或站点）的温柔防风控自动抢单脚本，保持5单、拟人随机节奏、零高频写盘
 // @match       http://*/*
 // @match       https://*/*

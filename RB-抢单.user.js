@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name        RB 抢单助手（白名单温柔版）
 // @namespace   https://rb-grab-gentle.local/
-// @version     3.3.1
+// @version     3.4.0
 // @author       RB
 // @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
 // @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
-// @description 严格白名单生效（支持锁定单个页面位置或站点）的温柔防风控自动抢单脚本，保持5单、拟人随机节奏、零高频写盘
+// @description 严格白名单生效（支持锁定单个页面位置或站点）的温柔防风控自动抢单脚本，保持5单、拟人随机节奏、自动过滤流水不足/流水计算单、零高频写盘
 // @match       http://*/*
 // @match       https://*/*
 // @run-at      document-start
@@ -26,7 +26,7 @@
   if (window.__rbGentleLoaded) return;
   window.__rbGentleLoaded = true;
 
-  const VERSION = '3.3';
+  const VERSION = '3.4.0';
   const HOST = location.host;
   const WHITELIST_KEY = 'rb_whitelist_v33';
   const CFG_GM_KEY = 'rb_cfg_v33_' + HOST;
@@ -242,13 +242,19 @@
   const STATIC_RE = /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|wasm)(?:[?#]|$)/i;
   const TEXTY_RE = /(?:application\/(?:json|javascript|x-javascript|x-www-form-urlencoded)|text\/(?:plain|javascript))/i;
   const FULL_RE = /上限|已达|超出|超过|limit|quota|最多|已满|达到|未完成|先完成|待审核|审核中|尚未完成/i;
-  const INSUFF_RE = /流水不足|余额不足|金额不足|额度不足|资金不足|保证金不足|insufficient/i;
+  const INSUFF_RE = /流水不足|流水计算|计算流水|核对流水|查流水|流水未达|未达流水|流水异常|流水不符|打码不足|打码量不足|有效投注不足|余额不足|金额不足|额度不足|资金不足|保证金不足|insufficient/i;
+  const FLOW_WORD_RE = /流水/;
+  const FLOW_POS_RE = /流水(?:正常|充足|已达标|达标|通过|满足|够|完成|ok|pass)/i;
+  const FLOW_BOOL_KEY_RE = /^(?:is)?(?:flow|turnover|dama|water)(?:insufficient|notenough|lack|short|fail|unmet|needcalc|calc)|^(?:need|show|has)(?:flowcalc|calcflow|checkflow|flowcheck|flowbutton|flowbtn)$/i;
+  const FLOW_TEXT_KEY_RE = /(?:flow|turnover|dama|water|bet|audit|risk|result|reason|remark|tip|tag|label|warn)/i;
+  const FLOW_LEARN_KEY_RE = /(?:flow|turnover|dama|bet|water|calc|audit|risk|check|valid|warn|special|status|flag|type|code|result|reason|limit|insufficient)/i;
+  const FLOW_STRICT_KEY_RE = /(?:flow|turnover|dama|water|calc)/i;
   const PERM_RE = /无权限|没有权限|权限不足|forbidden|禁止|封禁|冻结/i;
   const RISK_RE = /频繁|过快|风控|验证码|校验|滑块|限制|操作太快|请求过于频繁|too\s+many|rate\s*limit|captcha/i;
   const CAPTCHA_RE = /验证码|滑块|人机|图形验证|安全验证|captcha|geetest|recaptcha|turnstile/i;
   const AUTH_MSG_RE = /登录|login|token|过期|expire|unauthor|未授权|凭证|重新登陆|失效/i;
   const CLAIM_TEXT_RE = /^(?:立即)?(?:领取|认领|接单|抢单|领单|抢)$/;
-  const BAD_TEXT_RE = /已|取消|撤销|释放|退回|驳回|拒绝|删除|关闭|重置|详情|查看/;
+  const BAD_TEXT_RE = /已|取消|撤销|释放|退回|驳回|拒绝|删除|关闭|重置|详情|查看|流水/;
   const CLAIM_URL_RE = /(?:claim|grab|accept|rob|snatch|receive|take|抢)/i;
   const CLAIM_URL_EXCLUDE_RE = /(?:message|msg|notice|notify|language|cookie|heartbeat|ping|track|log|report|analytics|metric|stat|config|dict|menu|unread)/i;
   const LIST_URL_HINT_RE = /(?:list|page|query|pool|hall|wait|pending|todo|unclaim|order|task)/i;
@@ -403,7 +409,8 @@
       hidden: false,
       x: null,
       y: null,
-      speed: 'gentle'
+      speed: 'gentle',
+      filterFlow: true
     };
   }
 
@@ -411,6 +418,8 @@
     logs: new Map(),
     listCfg: null,
     acceptCfg: null,
+    flowRule: null,
+    domFlowHits: 0,
     cfgDirty: false,
     lastCfgSaveAt: 0,
     running: false,
@@ -567,11 +576,13 @@
     if (savedUi && typeof savedUi === 'object') {
       state.ui = Object.assign(defaultUiState(), savedUi);
       if (state.ui.speed !== 'standard') state.ui.speed = 'gentle';
+      if (state.ui.filterFlow === undefined) state.ui.filterFlow = true;
     }
     const savedCfg = safeGMGet(CFG_GM_KEY, null);
     if (savedCfg && typeof savedCfg === 'object') {
       state.listCfg = savedCfg.listCfg ? Object.assign({}, savedCfg.listCfg, { headers: cloneHeaders(savedCfg.listCfg.headers) }) : null;
       state.acceptCfg = savedCfg.acceptCfg ? Object.assign({}, savedCfg.acceptCfg, { headers: cloneHeaders(savedCfg.acceptCfg.headers) }) : null;
+      state.flowRule = (savedCfg.flowRule && savedCfg.flowRule.path) ? Object.assign({}, savedCfg.flowRule) : null;
       state.lastCfgSaveAt = savedCfg.savedAt || Date.now();
     }
     const sp = getSpeed();
@@ -581,13 +592,14 @@
   function saveCfgNow() {
     state.cfgDirty = false;
     state.lastCfgSaveAt = Date.now();
-    if (!state.listCfg && !state.acceptCfg) {
+    if (!state.listCfg && !state.acceptCfg && !state.flowRule) {
       safeGMDel(CFG_GM_KEY);
       return;
     }
     safeGMSet(CFG_GM_KEY, {
       listCfg: state.listCfg ? Object.assign({}, state.listCfg, { headers: cloneHeaders(state.listCfg.headers) }) : null,
       acceptCfg: state.acceptCfg ? Object.assign({}, state.acceptCfg, { headers: cloneHeaders(state.acceptCfg.headers) }) : null,
+      flowRule: state.flowRule ? Object.assign({}, state.flowRule) : null,
       savedAt: state.lastCfgSaveAt
     });
   }
@@ -687,7 +699,6 @@
       try { sleepWorker.terminate(); } catch (e) {}
       sleepWorker = null;
     }
-    // 立即唤醒残留 waiter，避免永久阻塞
     sleepWaiters.forEach((entry) => {
       try { clearTimeout(entry.fallback); } catch (e) {}
       try { entry.resolve(); } catch (e) {}
@@ -1046,7 +1057,7 @@
   installNetworkHooks();
 
   // =========================================================================
-  // 9. 请求记录、接口自动学习、动态鉴权头同步与脏配置自愈
+  // 9. 请求记录、接口自动学习、流水单多维过滤、动态鉴权头同步与脏配置自愈
   // =========================================================================
   function findArrays(obj, prefix, depth, out) {
     if (!obj || typeof obj !== 'object' || depth > 3) return;
@@ -1204,15 +1215,290 @@
     return false;
   }
 
+  // 增强版 JSON 流水不足/流水计算判定（支持数组递归、深层字段、语义布尔值及已学成规则）
   function itemInsufficient(it, depth) {
-    if (!it || typeof it !== 'object' || (depth || 0) > 2) return false;
+    const d = depth || 0;
+    if (!state.ui.filterFlow) return false;
+    if (!it || typeof it !== 'object' || d > 4) return false;
+
+    if (d === 0 && state.flowRule && state.flowRule.path) {
+      const rv = getByPath(it, state.flowRule.path);
+      if (rv !== undefined && rv !== null && String(rv) === String(state.flowRule.val)) {
+        return true;
+      }
+    }
+
+    if (Array.isArray(it)) {
+      for (let i = 0; i < it.length; i++) {
+        const v = it[i];
+        if (typeof v === 'string' && v.length <= 500) {
+          if (INSUFF_RE.test(v)) return true;
+          if (FLOW_WORD_RE.test(v) && !FLOW_POS_RE.test(v)) return true;
+        } else if (v && typeof v === 'object' && itemInsufficient(v, d + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     const keys = Object.keys(it);
     for (let i = 0; i < keys.length; i++) {
-      const v = it[keys[i]];
-      if (typeof v === 'string' && v.length <= 120 && INSUFF_RE.test(v)) return true;
-      if (v && typeof v === 'object' && !Array.isArray(v) && itemInsufficient(v, (depth || 0) + 1)) return true;
+      const k = keys[i];
+      const v = it[k];
+      if (typeof v === 'string' && v.length <= 500) {
+        if (INSUFF_RE.test(v)) return true;
+        if (FLOW_TEXT_KEY_RE.test(k) && FLOW_WORD_RE.test(v) && !FLOW_POS_RE.test(v)) return true;
+      } else if (v === true && FLOW_BOOL_KEY_RE.test(k)) {
+        return true;
+      } else if (v && typeof v === 'object' && itemInsufficient(v, d + 1)) {
+        return true;
+      }
     }
     return false;
+  }
+
+  // 页面表格 DOM 流水/流水计算特征检测（兼容普通表、ElementUI 固定列、AntD data-row-key）
+  function compactText(el) {
+    return String((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  }
+
+  function elemHasFlowMarker(el) {
+    if (!el) return false;
+    const full = compactText(el);
+    if (!full) return false;
+    if (INSUFF_RE.test(full)) return true;
+    const items = el.querySelectorAll('a, button, [role="button"], .el-button, .ant-btn, .el-tag, .ant-tag, span, div');
+    for (let i = 0; i < items.length; i++) {
+      const node = items[i];
+      if (node.children && node.children.length > 2) continue;
+      const t = compactText(node);
+      if (t.length >= 2 && t.length <= 16 && FLOW_WORD_RE.test(t) && !FLOW_POS_RE.test(t)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getPairedRowEls(rowEl) {
+    const out = [];
+    if (!rowEl) return out;
+    out.push(rowEl);
+    try {
+      const rowKey = rowEl.getAttribute && rowEl.getAttribute('data-row-key');
+      if (rowKey) {
+        const tbl = rowEl.closest('.ant-table, table') || document;
+        const siblings = tbl.querySelectorAll('tr[data-row-key]');
+        for (let i = 0; i < siblings.length; i++) {
+          if (siblings[i] !== rowEl && siblings[i].getAttribute('data-row-key') === rowKey) {
+            out.push(siblings[i]);
+          }
+        }
+      }
+      const elTable = rowEl.closest && rowEl.closest('.el-table');
+      if (elTable) {
+        const tbody = rowEl.parentElement;
+        if (tbody && tbody.tagName === 'TBODY') {
+          const idx = Array.prototype.indexOf.call(tbody.children, rowEl);
+          if (idx >= 0) {
+            const bodies = elTable.querySelectorAll('.el-table__body-wrapper tbody, .el-table__fixed-right .el-table__fixed-body-wrapper tbody, .el-table__fixed .el-table__fixed-body-wrapper tbody');
+            for (let b = 0; b < bodies.length; b++) {
+              const peer = bodies[b].children[idx];
+              if (peer && out.indexOf(peer) === -1) out.push(peer);
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function isDomButtonFlowBlocked(btn) {
+    if (!state.ui.filterFlow || !btn) return false;
+    try {
+      const td = btn.closest && btn.closest('td, [role="cell"], .cell');
+      if (td) {
+        const tdTxt = compactText(td);
+        if (FLOW_WORD_RE.test(tdTxt) && !FLOW_POS_RE.test(tdTxt)) return true;
+      }
+      const rowEl = btn.closest && btn.closest('tr, [role="row"], .el-table__row, .ant-table-row, li, [class*="row"], [class*="item"]');
+      if (rowEl) {
+        const group = getPairedRowEls(rowEl);
+        for (let i = 0; i < group.length; i++) {
+          if (elemHasFlowMarker(group[i])) return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function scanDomTableFlowState() {
+    const snap = {
+      hasTable: false,
+      flowCells: new Set(),
+      flowRowTexts: [],
+      cleanCells: new Set(),
+      cleanRowTexts: []
+    };
+    try {
+      const visited = new Set();
+      const rows = document.querySelectorAll('tbody tr, [role="row"], .el-table__row, .ant-table-row');
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (visited.has(r)) continue;
+        if (r.closest && r.closest('#__rbHost')) continue;
+        if (r.querySelector && r.querySelector('th')) continue;
+        if (!isVisible(r)) continue;
+
+        const group = getPairedRowEls(r);
+        let isFlow = false;
+        let combined = '';
+        const cellTexts = [];
+
+        for (let g = 0; g < group.length; g++) {
+          const gr = group[g];
+          visited.add(gr);
+          if (elemHasFlowMarker(gr)) isFlow = true;
+          const t = compactText(gr);
+          if (t) combined += '|' + t;
+          const tds = gr.querySelectorAll('td, [role="cell"]');
+          for (let c = 0; c < tds.length; c++) {
+            const ct = compactText(tds[c]);
+            if (ct.length >= 5 && ct.length <= 80) cellTexts.push(ct);
+          }
+        }
+
+        if (!combined) continue;
+        snap.hasTable = true;
+        if (isFlow) {
+          snap.flowRowTexts.push(combined);
+          for (let c = 0; c < cellTexts.length; c++) snap.flowCells.add(cellTexts[c]);
+        } else {
+          snap.cleanRowTexts.push(combined);
+          for (let c = 0; c < cellTexts.length; c++) snap.cleanCells.add(cellTexts[c]);
+        }
+      }
+    } catch (e) {}
+    return snap;
+  }
+
+  function rowMatchTokens(row, oid) {
+    const out = [];
+    const seen = new Set();
+    const pushTok = (val, minLen) => {
+      if (val === null || val === undefined) return;
+      const s = String(val).replace(/\s+/g, '').trim();
+      if (s.length >= minLen && s.length <= 64 && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    };
+    pushTok(oid, 4);
+    if (row && typeof row === 'object') {
+      const keys = Object.keys(row);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = row[k];
+        if (typeof v === 'string' || typeof v === 'number') {
+          if (/(?:order|sn|no|code|id|bill|trade|withdraw)/i.test(k)) {
+            pushTok(v, 6);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function matchRowInDomBuckets(tokens, cellsSet, rowTexts) {
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.length >= 5 && cellsSet.has(tok)) return true;
+      if (tok.length >= 8) {
+        for (let j = 0; j < rowTexts.length; j++) {
+          if (rowTexts[j].indexOf(tok) !== -1) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isRowFlowBlockedByDom(row, oid, domSnap) {
+    if (!state.ui.filterFlow || !domSnap || !domSnap.hasTable || !domSnap.flowRowTexts.length) return false;
+    const tokens = rowMatchTokens(row, oid);
+    if (!tokens.length) return false;
+    return matchRowInDomBuckets(tokens, domSnap.flowCells, domSnap.flowRowTexts);
+  }
+
+  function collectScalarFields(obj, prefix, depth, out) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 1) return;
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = obj[k];
+      const path = prefix ? (prefix + '.' + k) : k;
+      if (typeof v === 'boolean' || typeof v === 'number' || (typeof v === 'string' && v.length > 0 && v.length <= 40)) {
+        if (FLOW_LEARN_KEY_RE.test(k)) {
+          out.push({ path, key: k, val: v });
+        }
+      } else if (v && typeof v === 'object' && !Array.isArray(v) && depth < 1) {
+        collectScalarFields(v, path, depth + 1, out);
+      }
+    }
+  }
+
+  function learnFlowRuleFromDom(arr, domSnap) {
+    if (!state.ui.filterFlow || !domSnap || !domSnap.hasTable || !Array.isArray(arr) || !arr.length) return;
+    const badRows = [];
+    const goodRows = [];
+    for (let i = 0; i < arr.length; i++) {
+      const row = arr[i];
+      if (!row || typeof row !== 'object') continue;
+      const rawId = state.listCfg ? getByPath(row, state.listCfg.idField) : '';
+      const oid = rawId === null || rawId === undefined ? '' : String(rawId);
+      const tokens = rowMatchTokens(row, oid);
+      if (!tokens.length) continue;
+      if (domSnap.flowRowTexts.length && matchRowInDomBuckets(tokens, domSnap.flowCells, domSnap.flowRowTexts)) {
+        badRows.push(row);
+      } else if (domSnap.cleanRowTexts.length && matchRowInDomBuckets(tokens, domSnap.cleanCells, domSnap.cleanRowTexts)) {
+        goodRows.push(row);
+      }
+    }
+
+    // 持续防误杀校验：若已有学成规则命中了正常单，立即撤销
+    if (state.flowRule && state.flowRule.path && goodRows.length) {
+      for (let i = 0; i < goodRows.length; i++) {
+        const gv = getByPath(goodRows[i], state.flowRule.path);
+        if (gv !== undefined && gv !== null && String(gv) === String(state.flowRule.val)) {
+          state.flowRule = null;
+          saveCfgNow();
+          break;
+        }
+      }
+    }
+
+    if (state.flowRule || !badRows.length || goodRows.length < 2) return;
+
+    const cands = [];
+    collectScalarFields(badRows[0], '', 0, cands);
+    for (let i = 0; i < cands.length; i++) {
+      const c = cands[i];
+      const targetStr = String(c.val);
+      const allBadMatch = badRows.every((r) => {
+        const v = getByPath(r, c.path);
+        return v !== undefined && v !== null && String(v) === targetStr;
+      });
+      if (!allBadMatch) continue;
+      const anyGoodMatch = goodRows.some((r) => {
+        const v = getByPath(r, c.path);
+        return v !== undefined && v !== null && String(v) === targetStr;
+      });
+      if (anyGoodMatch) continue;
+
+      if ((FLOW_STRICT_KEY_RE.test(c.key) && badRows.length >= 1) || badRows.length >= 2) {
+        state.flowRule = { path: c.path, val: c.val, learnedAt: Date.now() };
+        saveCfgNow();
+        break;
+      }
+    }
   }
 
   function refreshCfgHeaders(item) {
@@ -1409,6 +1695,7 @@
   function invalidateLearnedCfg(reason) {
     state.listCfg = null;
     state.acceptCfg = null;
+    state.flowRule = null;
     state.run.apiBroken = false;
     state.run.apiBrokenAt = 0;
     state.run.apiProbeFails = 0;
@@ -1551,7 +1838,7 @@
   }
 
   // =========================================================================
-  // 11. DOM 点击兜底（拟人停顿）与安全刷新
+  // 11. DOM 点击兜底（拟人停顿 + 整行过滤流水/流水计算单）与安全刷新
   // =========================================================================
   function isVisible(el) {
     if (!el || !el.getBoundingClientRect) return false;
@@ -1571,6 +1858,8 @@
 
   function findClaimButton() {
     const nodes = document.querySelectorAll('button, a, [role="button"], .ant-btn, .el-button, span[class*="btn"], div[class*="btn"]');
+    let domSkipped = 0;
+    let found = null;
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
       if (el.closest && el.closest('#__rbHost')) continue;
@@ -1579,9 +1868,19 @@
       if (txt.length < 1 || txt.length > 8) continue;
       if (BAD_TEXT_RE.test(txt)) continue;
       if (!CLAIM_TEXT_RE.test(txt)) continue;
-      if (isVisible(el) && !isDisabledEl(el)) return el;
+      if (!isVisible(el) || isDisabledEl(el)) continue;
+      if (isDomButtonFlowBlocked(el)) {
+        domSkipped++;
+        continue;
+      }
+      found = el;
+      break;
     }
-    return null;
+    if (domSkipped > 0) {
+      state.skipNow = domSkipped;
+      state.domFlowHits += domSkipped;
+    }
+    return found;
   }
 
   async function confirmIfAsked(runId) {
@@ -1610,7 +1909,7 @@
     const sp = getSpeed();
     await sleep(randInt(sp.domPreClickMin, sp.domPreClickMax));
     if (!state.running || state.runId !== runId) return false;
-    if (!isVisible(btn) || isDisabledEl(btn)) return false;
+    if (!isVisible(btn) || isDisabledEl(btn) || isDomButtonFlowBlocked(btn)) return false;
     btn.click();
     await confirmIfAsked(runId);
     return true;
@@ -1799,7 +2098,6 @@
       state.claimHttpBadStreak = 0;
       state.claimBizBadStreak = 0;
       state.claimBizHealedOnce = false;
-      // 手动点击开始时若此前接口已确认损坏，不强行切回坏配置，改为让主循环先探测一次
       if (state.run.apiBroken) {
         state.run.apiProbeAt = 0;
       }
@@ -1940,7 +2238,6 @@
               continue;
             }
           }
-          // 无可点订单且用户空闲：温和等待后刷新
           if (idleMs() >= sp.idleReload && now - (state.run.lastReload || 0) > randInt(35000, 50000)) {
             state.run.domFails = 0;
             state.run.domCooldownUntil = 0;
@@ -2019,9 +2316,16 @@
 
           pruneRunState();
 
-          // 挑选目标订单
+          // 同步扫描页面 DOM 表格里的“流水计算”行，并自动学习隐藏字段
+          const domSnap = state.ui.filterFlow ? scanDomTableFlowState() : null;
+          if (domSnap && domSnap.hasTable) {
+            learnFlowRuleFromDom(arr, domSnap);
+          }
+
+          // 挑选目标订单（三重过滤：已拉黑缓存 + JSON 深度/规则扫描 + 页面 DOM 流水计算联动）
           let targetId = null;
           let skippedCount = 0;
+          let blockDirty = false;
           const now = Date.now();
           for (let i = 0; i < arr.length; i++) {
             const row = arr[i];
@@ -2030,7 +2334,18 @@
             if (rawId === null || rawId === undefined || rawId === '') continue;
             const oid = String(rawId);
             if (state.run.tried[oid] && now - state.run.tried[oid] < TRIED_TTL) continue;
-            if ((state.run.blocked[oid] && now - state.run.blocked[oid] < BLOCK_TTL) || itemInsufficient(row, 0)) {
+
+            const blockedByCache = !!(state.run.blocked[oid] && now - state.run.blocked[oid] < BLOCK_TTL);
+            const blockedByJson = state.ui.filterFlow && itemInsufficient(row, 0);
+            const blockedByDom = state.ui.filterFlow && isRowFlowBlockedByDom(row, oid, domSnap);
+
+            if (blockedByCache || blockedByJson || blockedByDom) {
+              if ((blockedByJson || blockedByDom) && !blockedByCache) {
+                state.run.blocked[oid] = now;
+                state.run.skipped = (state.run.skipped || 0) + 1;
+                if (blockedByDom) state.domFlowHits++;
+                blockDirty = true;
+              }
               skippedCount++;
               continue;
             }
@@ -2038,6 +2353,7 @@
             break;
           }
           state.skipNow = skippedCount;
+          if (blockDirty) saveRun();
 
           if (targetId) {
             // 拟人微停顿，避免查完列表 0ms 瞬发接单
@@ -2094,7 +2410,6 @@
                 continue;
               }
             } else {
-              // 连续业务报错（排除常见“手慢了/已被抢”）
               registerResult(false, r.short || '未抢到', 'fail');
               if (!/已被|手慢|不存在|已领|已抢|失效|结束/i.test(r.norm || '')) {
                 state.claimBizBadStreak++;
@@ -2192,6 +2507,9 @@
       mode: activeRule.mode,
       rule: activeRule.label,
       speed: state.ui.speed,
+      filterFlow: !!state.ui.filterFlow,
+      flowRule: state.flowRule ? { path: state.flowRule.path, val: state.flowRule.val } : null,
+      domFlowHits: state.domFlowHits,
       page: sanitizeUrlForDiag(location.href),
       hooked: state.hooked,
       worker: !!sleepWorker,
@@ -2257,6 +2575,7 @@
     stopLoop('');
     state.listCfg = null;
     state.acceptCfg = null;
+    state.flowRule = null;
     safeGMDel(CFG_GM_KEY);
     try { localStorage.removeItem(RUN_LOCAL_KEY); } catch (e) {}
     state.run = defaultRunState();
@@ -2299,7 +2618,7 @@
       font-size: 12px; transition: background 0.15s, color 0.15s;
     }
     .ibtn:hover { background: #e2e8f0; color: #0f172a; }
-    .body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+    .body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 7px; }
     .scope-row {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
       font-size: 11px; color: #64748b; background: #f8fafc; border-radius: 8px; padding: 4px 7px;
@@ -2322,6 +2641,16 @@
       background: rgba(34, 197, 94, 0.18); color: #15803d;
       border: 1px solid rgba(34, 197, 94, 0.35);
       box-shadow: 0 1px 4px rgba(22, 163, 74, 0.12);
+    }
+    .filter-btn {
+      width: 100%; border-radius: 8px; padding: 4px 8px; font-size: 11px; font-weight: 600;
+      cursor: pointer; text-align: left; transition: all 0.15s ease;
+    }
+    .filter-btn.on {
+      background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0;
+    }
+    .filter-btn.off {
+      background: #f8fafc; color: #64748b; border: 1px solid #e2e8f0;
     }
     .main-btn {
       width: 100%; border-radius: 11px; padding: 9px 10px; font-size: 13px; font-weight: 700;
@@ -2421,7 +2750,7 @@
   }
 
   function subText() {
-    if (!state.run.lastAt) return 'v' + VERSION + ' · 零高频写盘 · 温柔防风控';
+    if (!state.run.lastAt) return 'v' + VERSION + ' · 零高频写盘 · 过滤流水单';
     const d = new Date(state.run.lastAt);
     const t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
     const icon = state.run.lastOk === true ? '✓' : (state.run.lastOk === false ? '·' : '');
@@ -2431,7 +2760,7 @@
   function clampPos() {
     if (!hostEl) return;
     const w = state.ui.collapsed ? 42 : 208;
-    const h = state.ui.collapsed ? 42 : 240;
+    const h = state.ui.collapsed ? 42 : 270;
     const maxX = Math.max(8, window.innerWidth - w - 8);
     const maxY = Math.max(8, window.innerHeight - h - 8);
     if (state.ui.x === null || state.ui.y === null) {
@@ -2508,6 +2837,10 @@
         state.ui.speed = 'standard';
         const sp = getSpeed();
         state.nextKeepFreshMs = randInt(sp.keepFreshMin, sp.keepFreshMax);
+        saveUi();
+        render();
+      } else if (act === 'toggle-flow') {
+        state.ui.filterFlow = !state.ui.filterFlow;
         saveUi();
         render();
       } else if (act === 'reset-ask') {
@@ -2594,7 +2927,7 @@
     if (!wrap) return;
     const st = uiStatus();
     const confirming = Date.now() < state.resetConfirmUntil;
-    const sig = [state.ui.collapsed ? 1 : 0, state.running ? 1 : 0, state.ui.speed, st, confirming ? 1 : 0].join('|');
+    const sig = [state.ui.collapsed ? 1 : 0, state.running ? 1 : 0, state.ui.speed, state.ui.filterFlow ? 1 : 0, st, confirming ? 1 : 0].join('|');
 
     if (sig !== lastRenderSig) {
       lastRenderSig = sig;
@@ -2623,6 +2956,7 @@
                 <button class="seg-btn ${state.ui.speed === 'gentle' ? 'active' : ''}" data-act="speed-gentle">温柔(推荐)</button>
                 <button class="seg-btn ${state.ui.speed === 'standard' ? 'active' : ''}" data-act="speed-standard">标准</button>
               </div>
+              <button class="filter-btn ${state.ui.filterFlow ? 'on' : 'off'}" data-act="toggle-flow">${state.ui.filterFlow ? '✓ 已过滤流水/流水计算单' : '○ 未过滤流水单（点击开启）'}</button>
               <button class="main-btn ${state.running ? 'stop' : 'start'}" data-act="toggle">${state.running ? '暂停抢单' : '开始抢单'}</button>
               <div class="msg ${st === 'warn' ? 'warn' : (st === 'wait' ? 'wait' : '')}" id="rbMsg"></div>
               <div class="sub" id="rbSub"></div>

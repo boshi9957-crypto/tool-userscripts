@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name        RB 抢单助手（白名单温柔版）
 // @namespace   https://rb-grab-gentle.local/
-// @version     3.4.0
+// @version     3.5.0
 // @author       RB
 // @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
 // @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
-// @description 严格白名单生效（支持锁定单个页面位置或站点）的温柔防风控自动抢单脚本，保持5单、拟人随机节奏、自动过滤流水不足/流水计算单、零高频写盘
+// @description 严格白名单生效（支持锁定单个页面位置或站点）的防风控自动抢单脚本，支持温柔/标准/竞速三档、手慢秒切下一单、错峰防撞车、自动过滤流水不足/流水计算单、零高频写盘
 // @match       http://*/*
 // @match       https://*/*
 // @run-at      document-start
@@ -26,7 +26,7 @@
   if (window.__rbGentleLoaded) return;
   window.__rbGentleLoaded = true;
 
-  const VERSION = '3.4.0';
+  const VERSION = '3.5.0';
   const HOST = location.host;
   const WHITELIST_KEY = 'rb_whitelist_v33';
   const CFG_GM_KEY = 'rb_cfg_v33_' + HOST;
@@ -175,7 +175,7 @@
   }
 
   // =========================================================================
-  // 2. 常量、两档温柔防风控节奏与业务文本规则
+  // 2. 常量、三档防风控节奏与业务文本规则
   // =========================================================================
   const SPEED_PRESETS = {
     gentle: {
@@ -186,6 +186,8 @@
       breatheEveryMax: 10,
       breatheMin: 5000,
       breatheMax: 7500,
+      preClaimMin: 180,
+      preClaimMax: 420,
       claimGapMin: 5000,
       claimGapMax: 8000,
       fullBase: 10000,
@@ -198,18 +200,26 @@
       domPreClickMin: 600,
       domPreClickMax: 1300,
       domConfirmMin: 700,
-      domConfirmMax: 1400
+      domConfirmMax: 1400,
+      missRetryMax: 2,
+      missGapMin: 300,
+      missGapMax: 600,
+      failSleepMin: 2500,
+      failSleepMax: 4500,
+      antiCollide: false
     },
     standard: {
       name: '标准',
-      pollMin: 1200,
-      pollMax: 2000,
+      pollMin: 1100,
+      pollMax: 1900,
       breatheEveryMin: 0,
       breatheEveryMax: 0,
       breatheMin: 0,
       breatheMax: 0,
-      claimGapMin: 3500,
-      claimGapMax: 5000,
+      preClaimMin: 50,
+      preClaimMax: 140,
+      claimGapMin: 2800,
+      claimGapMax: 4200,
       fullBase: 6000,
       fullStep: 1000,
       fullMax: 11000,
@@ -220,7 +230,43 @@
       domPreClickMin: 300,
       domPreClickMax: 700,
       domConfirmMin: 500,
-      domConfirmMax: 900
+      domConfirmMax: 900,
+      missRetryMax: 3,
+      missGapMin: 100,
+      missGapMax: 220,
+      failSleepMin: 1500,
+      failSleepMax: 2800,
+      antiCollide: false
+    },
+    fast: {
+      name: '竞速',
+      pollMin: 450,
+      pollMax: 850,
+      breatheEveryMin: 0,
+      breatheEveryMax: 0,
+      breatheMin: 0,
+      breatheMax: 0,
+      preClaimMin: 0,
+      preClaimMax: 60,
+      claimGapMin: 1200,
+      claimGapMax: 2200,
+      fullBase: 3000,
+      fullStep: 800,
+      fullMax: 6000,
+      fullJitter: 0.15,
+      keepFreshMin: 25 * 60000,
+      keepFreshMax: 35 * 60000,
+      idleReload: 20000,
+      domPreClickMin: 100,
+      domPreClickMax: 280,
+      domConfirmMin: 200,
+      domConfirmMax: 450,
+      missRetryMax: 3,
+      missGapMin: 50,
+      missGapMax: 140,
+      failSleepMin: 600,
+      failSleepMax: 1200,
+      antiCollide: true
     }
   };
 
@@ -231,6 +277,7 @@
   const TRIED_TTL = 30000;
   const HEAL_GAP = 20000;
   const BLOCK_TTL = 10 * 60000;
+  const DOM_SCAN_TTL = 2500;
   const OWNER_STALE_MS = 90000;
   const WATCHDOG_INTERVAL = 30000;
   const WATCHDOG_STALL_MS = 4 * 60000;
@@ -243,6 +290,7 @@
   const TEXTY_RE = /(?:application\/(?:json|javascript|x-javascript|x-www-form-urlencoded)|text\/(?:plain|javascript))/i;
   const FULL_RE = /上限|已达|超出|超过|limit|quota|最多|已满|达到|未完成|先完成|待审核|审核中|尚未完成/i;
   const INSUFF_RE = /流水不足|流水计算|计算流水|核对流水|查流水|流水未达|未达流水|流水异常|流水不符|打码不足|打码量不足|有效投注不足|余额不足|金额不足|额度不足|资金不足|保证金不足|insufficient/i;
+  const MISS_MSG_RE = /已被|手慢|不存在|已领|已抢|失效|结束|抢完|领完/i;
   const FLOW_WORD_RE = /流水/;
   const FLOW_POS_RE = /流水(?:正常|充足|已达标|达标|通过|满足|够|完成|ok|pass)/i;
   const FLOW_BOOL_KEY_RE = /^(?:is)?(?:flow|turnover|dama|water)(?:insufficient|notenough|lack|short|fail|unmet|needcalc|calc)|^(?:need|show|has)(?:flowcalc|calcflow|checkflow|flowcheck|flowbutton|flowbtn)$/i;
@@ -273,7 +321,7 @@
   }
 
   function getSpeed() {
-    return SPEED_PRESETS[state.ui.speed === 'standard' ? 'standard' : 'gentle'];
+    return SPEED_PRESETS[state.ui.speed] || SPEED_PRESETS.gentle;
   }
 
   function dayKey() {
@@ -420,6 +468,9 @@
     acceptCfg: null,
     flowRule: null,
     domFlowHits: 0,
+    domSnapCache: null,
+    domSnapAt: 0,
+    missSwitchCount: 0,
     cfgDirty: false,
     lastCfgSaveAt: 0,
     running: false,
@@ -575,7 +626,7 @@
     const savedUi = safeGMGet(UI_GM_KEY, null);
     if (savedUi && typeof savedUi === 'object') {
       state.ui = Object.assign(defaultUiState(), savedUi);
-      if (state.ui.speed !== 'standard') state.ui.speed = 'gentle';
+      if (!SPEED_PRESETS[state.ui.speed]) state.ui.speed = 'gentle';
       if (state.ui.filterFlow === undefined) state.ui.filterFlow = true;
     }
     const savedCfg = safeGMGet(CFG_GM_KEY, null);
@@ -1381,6 +1432,17 @@
     return snap;
   }
 
+  function getCachedDomFlowSnap(force) {
+    if (!state.ui.filterFlow) return null;
+    const now = Date.now();
+    if (!force && state.domSnapCache && (now - state.domSnapAt < DOM_SCAN_TTL)) {
+      return state.domSnapCache;
+    }
+    state.domSnapCache = scanDomTableFlowState();
+    state.domSnapAt = now;
+    return state.domSnapCache;
+  }
+
   function rowMatchTokens(row, oid) {
     const out = [];
     const seen = new Set();
@@ -1696,6 +1758,8 @@
     state.listCfg = null;
     state.acceptCfg = null;
     state.flowRule = null;
+    state.domSnapCache = null;
+    state.domSnapAt = 0;
     state.run.apiBroken = false;
     state.run.apiBrokenAt = 0;
     state.run.apiProbeFails = 0;
@@ -2172,7 +2236,7 @@
           continue;
         }
 
-        // 5. 待刷新保活（距上次刷新超过 45~60 分钟才刷新）
+        // 5. 待刷新保活（距上次刷新超过周期且用户空闲才刷新）
         if (state.run.pendingRefresh) {
           state.run.pendingRefresh = false;
           if (Date.now() - (state.run.lastReload || 0) > state.nextKeepFreshMs && idleMs() >= sp.idleReload) {
@@ -2316,14 +2380,19 @@
 
           pruneRunState();
 
-          // 同步扫描页面 DOM 表格里的“流水计算”行，并自动学习隐藏字段
-          const domSnap = state.ui.filterFlow ? scanDomTableFlowState() : null;
-          if (domSnap && domSnap.hasTable) {
-            learnFlowRuleFromDom(arr, domSnap);
+          // 带 2.5s 缓存扫描页面 DOM 表格里的“流水计算”行，避免热路径频繁卡主线程
+          let domSnap = null;
+          if (state.ui.filterFlow) {
+            const prevSnapAt = state.domSnapAt;
+            domSnap = getCachedDomFlowSnap(false);
+            if (domSnap && domSnap.hasTable && state.domSnapAt !== prevSnapAt) {
+              learnFlowRuleFromDom(arr, domSnap);
+            }
           }
 
-          // 挑选目标订单（三重过滤：已拉黑缓存 + JSON 深度/规则扫描 + 页面 DOM 流水计算联动）
-          let targetId = null;
+          // 收集本轮全部合格候选订单（三重过滤：已拉黑缓存 + JSON 深度/规则扫描 + 页面 DOM 流水计算联动）
+          const candidates = [];
+          const seenIds = new Set();
           let skippedCount = 0;
           let blockDirty = false;
           const now = Date.now();
@@ -2333,6 +2402,8 @@
             const rawId = getByPath(row, state.listCfg.idField);
             if (rawId === null || rawId === undefined || rawId === '') continue;
             const oid = String(rawId);
+            if (seenIds.has(oid)) continue;
+            seenIds.add(oid);
             if (state.run.tried[oid] && now - state.run.tried[oid] < TRIED_TTL) continue;
 
             const blockedByCache = !!(state.run.blocked[oid] && now - state.run.blocked[oid] < BLOCK_TTL);
@@ -2349,92 +2420,151 @@
               skippedCount++;
               continue;
             }
-            targetId = oid;
-            break;
+            candidates.push(oid);
           }
           state.skipNow = skippedCount;
           if (blockDirty) saveRun();
 
-          if (targetId) {
-            // 拟人微停顿，避免查完列表 0ms 瞬发接单
-            await sleep(randInt(180, 480));
-            if (!state.running || state.runId !== runId) break;
-
-            state.run.tried[targetId] = Date.now();
-            const r = await claimOne(targetId);
-            if (!state.running || state.runId !== runId) break;
-
-            if (r.status === 0 || r.status >= 500) {
-              registerResult(false, r.short, 'net');
-              await sleepChunked(randInt(3000, 5000), runId, 'poll');
-              continue;
-            }
-            if (r.status === 401 || r.status === 403) {
-              if (await authBad(runId, '接单 ' + r.status)) break;
-              continue;
-            }
-            if (r.risk || r.captcha) {
-              delete state.run.tried[targetId];
-              registerResult(false, r.short || '触发风控', 'risk');
-              if (await handleRiskThrottle(runId, r.short, r.captcha)) break;
-              continue;
-            }
-            if (r.perm) {
-              registerResult(false, r.short || '无权限', 'perm');
-              stopLoop('权限受限：' + (r.short || '请检查账号状态'));
-              break;
-            }
-            if (r.insuff) {
-              state.run.blocked[targetId] = Date.now();
-              delete state.run.tried[targetId];
-              registerResult(false, r.short || '流水/余额不足', 'skip');
-              await sleep(randInt(450, 900));
-              continue;
-            }
-            if (r.full) {
-              delete state.run.tried[targetId];
-              registerResult(false, r.short || '名额已满', 'full');
-              continue;
-            }
-            if (r.ok) {
-              registerResult(true, r.short || '接单成功', 'ok');
-              continue;
-            }
-
-            // 接单接口 400/404/405/410/422 持续报错 → 自动作废脏配置
-            if (r.status === 400 || r.status === 404 || r.status === 405 || r.status === 410 || r.status === 422) {
-              state.claimHttpBadStreak++;
-              registerResult(false, r.short || ('HTTP ' + r.status), 'fail');
-              if (state.claimHttpBadStreak >= 3) {
-                invalidateLearnedCfg('接单接口持续 HTTP ' + r.status);
-                continue;
+          if (candidates.length > 0) {
+            // 竞速档错峰防撞车：多单并存时随机打散前 4 条顺序，避免全员死磕第 1 条
+            if (sp.antiCollide && candidates.length > 1) {
+              const topN = Math.min(candidates.length, 4);
+              for (let i = topN - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                const tmp = candidates[i];
+                candidates[i] = candidates[j];
+                candidates[j] = tmp;
               }
-            } else {
+            }
+
+            const maxTry = Math.min(candidates.length, sp.missRetryMax || 1);
+            let stopOuter = false;
+
+            for (let attempt = 0; attempt < maxTry; attempt++) {
+              if (!state.running || state.runId !== runId) {
+                stopOuter = true;
+                break;
+              }
+
+              const targetId = candidates[attempt];
+              if (attempt === 0) {
+                const preWait = randInt(sp.preClaimMin, sp.preClaimMax);
+                if (preWait > 0) {
+                  await sleep(preWait);
+                  if (!state.running || state.runId !== runId) {
+                    stopOuter = true;
+                    break;
+                  }
+                }
+              } else {
+                await sleep(randInt(sp.missGapMin, sp.missGapMax));
+                if (!state.running || state.runId !== runId) {
+                  stopOuter = true;
+                  break;
+                }
+              }
+
+              state.run.tried[targetId] = Date.now();
+              const r = await claimOne(targetId);
+              if (!state.running || state.runId !== runId) {
+                stopOuter = true;
+                break;
+              }
+
+              if (r.status === 0 || r.status >= 500) {
+                registerResult(false, r.short, 'net');
+                await sleepChunked(randInt(2500, 4500), runId, 'poll');
+                break;
+              }
+              if (r.status === 401 || r.status === 403) {
+                if (await authBad(runId, '接单 ' + r.status)) stopOuter = true;
+                break;
+              }
+              if (r.risk || r.captcha) {
+                delete state.run.tried[targetId];
+                state.backoff = Math.min(4, state.backoff * 1.4);
+                registerResult(false, r.short || '触发风控', 'risk');
+                if (await handleRiskThrottle(runId, r.short, r.captcha)) stopOuter = true;
+                break;
+              }
+              if (r.perm) {
+                registerResult(false, r.short || '无权限', 'perm');
+                stopLoop('权限受限：' + (r.short || '请检查账号状态'));
+                stopOuter = true;
+                break;
+              }
+              if (r.insuff) {
+                state.run.blocked[targetId] = Date.now();
+                delete state.run.tried[targetId];
+                registerResult(false, r.short || '流水/余额不足', 'skip');
+                if (attempt + 1 < maxTry) {
+                  state.missSwitchCount++;
+                  continue;
+                }
+                await sleep(randInt(250, 500));
+                break;
+              }
+              if (r.full) {
+                delete state.run.tried[targetId];
+                registerResult(false, r.short || '名额已满', 'full');
+                break;
+              }
+              if (r.ok) {
+                registerResult(true, r.short || '接单成功', 'ok');
+                break;
+              }
+
+              // 接单接口 400/404/405/410/422 持续报错 → 自动作废脏配置
+              if (r.status === 400 || r.status === 404 || r.status === 405 || r.status === 410 || r.status === 422) {
+                state.claimHttpBadStreak++;
+                registerResult(false, r.short || ('HTTP ' + r.status), 'fail');
+                if (state.claimHttpBadStreak >= 3) {
+                  invalidateLearnedCfg('接单接口持续 HTTP ' + r.status);
+                } else {
+                  await sleepChunked(randInt(sp.failSleepMin, sp.failSleepMax), runId, 'poll');
+                }
+                break;
+              }
+
+              // 业务未抢到：区分“手慢/已被抢”与其他业务报错
               registerResult(false, r.short || '未抢到', 'fail');
-              if (!/已被|手慢|不存在|已领|已抢|失效|结束/i.test(r.norm || '')) {
+              if (MISS_MSG_RE.test(r.norm || '')) {
+                state.claimBizBadStreak = 0;
+                if (state.run.failStreak >= MAX_FAIL) {
+                  state.soft = '连续未抢到较多，已自动降速保护';
+                  await sleepChunked(randInt(35000, 60000), runId, 'poll');
+                  break;
+                }
+                if (attempt + 1 < maxTry) {
+                  state.missSwitchCount++;
+                  continue;
+                }
+                await sleep(randInt(sp.missGapMin, sp.missGapMax));
+                break;
+              } else {
                 state.claimBizBadStreak++;
                 if (state.claimBizBadStreak >= 6) {
                   if (!state.claimBizHealedOnce) {
                     state.claimBizHealedOnce = true;
                     state.claimBizBadStreak = 0;
                     await reloadPage(runId);
-                    continue;
+                    break;
                   } else {
                     invalidateLearnedCfg('接单接口持续业务异常：' + (r.short || ''));
-                    continue;
+                    break;
                   }
                 }
-              } else {
-                state.claimBizBadStreak = 0;
+                if (state.run.failStreak >= MAX_FAIL) {
+                  state.soft = '连续未抢到较多，已自动降速保护';
+                  await sleepChunked(randInt(35000, 60000), runId, 'poll');
+                } else {
+                  await sleepChunked(randInt(sp.failSleepMin, sp.failSleepMax), runId, 'poll');
+                }
+                break;
               }
             }
 
-            if (state.run.failStreak >= MAX_FAIL) {
-              state.soft = '连续未抢到较多，已自动降速保护';
-              await sleepChunked(randInt(35000, 60000), runId, 'poll');
-            } else {
-              await sleepChunked(randInt(3000, 5000), runId, 'poll');
-            }
+            if (stopOuter) break;
             continue;
           }
         } catch (err) {
@@ -2448,7 +2578,7 @@
           continue;
         }
 
-        // 10. 本轮结束：拟人随机间隔 + 温柔阅读停顿
+        // 10. 本轮结束：拟人随机间隔 + 温柔档阅读停顿
         renderSoon();
         state.loopCount++;
         let waitMs = Math.round(randInt(sp.pollMin, sp.pollMax) * state.backoff);
@@ -2510,6 +2640,7 @@
       filterFlow: !!state.ui.filterFlow,
       flowRule: state.flowRule ? { path: state.flowRule.path, val: state.flowRule.val } : null,
       domFlowHits: state.domFlowHits,
+      missSwitchCount: state.missSwitchCount,
       page: sanitizeUrlForDiag(location.href),
       hooked: state.hooked,
       worker: !!sleepWorker,
@@ -2576,6 +2707,8 @@
     state.listCfg = null;
     state.acceptCfg = null;
     state.flowRule = null;
+    state.domSnapCache = null;
+    state.domSnapAt = 0;
     safeGMDel(CFG_GM_KEY);
     try { localStorage.removeItem(RUN_LOCAL_KEY); } catch (e) {}
     state.run = defaultRunState();
@@ -2600,7 +2733,7 @@
     :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
     * { box-sizing: border-box; }
     .card {
-      width: 204px; background: rgba(255, 255, 255, 0.96); color: #1f2937;
+      width: 210px; background: rgba(255, 255, 255, 0.96); color: #1f2937;
       border-radius: 16px; border: 1px solid rgba(226, 232, 240, 0.95);
       box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
       backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -2630,11 +2763,11 @@
     }
     .scope-rm:hover { color: #dc2626; }
     .seg {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
+      display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 3px; padding: 3px;
       background: #f1f5f9; border-radius: 10px;
     }
     .seg-btn {
-      border: none; border-radius: 7px; padding: 4px 0; font-size: 11.5px; font-weight: 600;
+      border: 1px solid transparent; border-radius: 7px; padding: 4px 0; font-size: 11.5px; font-weight: 600;
       cursor: pointer; background: transparent; color: #64748b; transition: all 0.18s ease;
     }
     .seg-btn.active {
@@ -2735,7 +2868,7 @@
     if (state.running) {
       if (state.soft) return state.soft;
       if (riskLeft() > 0) return '限流降温中 · 剩 ' + mmss(riskLeft());
-      if (fullLeft() > 0) return '已满5单，温柔守候 · 今日 ' + today + ' 单';
+      if (fullLeft() > 0) return '已满5单，守候中 · 今日 ' + today + ' 单';
       if (cooldownLeft() > 0) return '刚抢到一单，冷却中 · 今日 ' + today + ' 单';
       if (apiOn()) {
         const extra = (state.skipNow > 0 || state.run.skipped > 0) ? (' · 过滤 ' + (state.run.skipped || state.skipNow)) : '';
@@ -2750,7 +2883,7 @@
   }
 
   function subText() {
-    if (!state.run.lastAt) return 'v' + VERSION + ' · 零高频写盘 · 过滤流水单';
+    if (!state.run.lastAt) return 'v' + VERSION + ' · 过滤流水 · 错峰提速';
     const d = new Date(state.run.lastAt);
     const t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
     const icon = state.run.lastOk === true ? '✓' : (state.run.lastOk === false ? '·' : '');
@@ -2759,7 +2892,7 @@
 
   function clampPos() {
     if (!hostEl) return;
-    const w = state.ui.collapsed ? 42 : 208;
+    const w = state.ui.collapsed ? 42 : 214;
     const h = state.ui.collapsed ? 42 : 270;
     const maxX = Math.max(8, window.innerWidth - w - 8);
     const maxY = Math.max(8, window.innerHeight - h - 8);
@@ -2827,20 +2960,16 @@
         render();
       } else if (act === 'diag') {
         copyDiag();
-      } else if (act === 'speed-gentle') {
-        state.ui.speed = 'gentle';
-        const sp = getSpeed();
-        state.nextKeepFreshMs = randInt(sp.keepFreshMin, sp.keepFreshMax);
-        saveUi();
-        render();
-      } else if (act === 'speed-standard') {
-        state.ui.speed = 'standard';
+      } else if (act === 'speed-gentle' || act === 'speed-standard' || act === 'speed-fast') {
+        state.ui.speed = act.slice(6);
         const sp = getSpeed();
         state.nextKeepFreshMs = randInt(sp.keepFreshMin, sp.keepFreshMax);
         saveUi();
         render();
       } else if (act === 'toggle-flow') {
         state.ui.filterFlow = !state.ui.filterFlow;
+        state.domSnapCache = null;
+        state.domSnapAt = 0;
         saveUi();
         render();
       } else if (act === 'reset-ask') {
@@ -2953,8 +3082,9 @@
                 <button class="scope-rm" data-act="rm-whitelist" title="移除此生效位置">移除</button>
               </div>
               <div class="seg">
-                <button class="seg-btn ${state.ui.speed === 'gentle' ? 'active' : ''}" data-act="speed-gentle">温柔(推荐)</button>
+                <button class="seg-btn ${state.ui.speed === 'gentle' ? 'active' : ''}" data-act="speed-gentle">温柔</button>
                 <button class="seg-btn ${state.ui.speed === 'standard' ? 'active' : ''}" data-act="speed-standard">标准</button>
+                <button class="seg-btn ${state.ui.speed === 'fast' ? 'active' : ''}" data-act="speed-fast">竞速</button>
               </div>
               <button class="filter-btn ${state.ui.filterFlow ? 'on' : 'off'}" data-act="toggle-flow">${state.ui.filterFlow ? '✓ 已过滤流水/流水计算单' : '○ 未过滤流水单（点击开启）'}</button>
               <button class="main-btn ${state.running ? 'stop' : 'start'}" data-act="toggle">${state.running ? '暂停抢单' : '开始抢单'}</button>

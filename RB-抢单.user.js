@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name        RB 抢单助手（白名单温柔版）
 // @namespace   https://rb-grab-gentle.local/
-// @version     3.5.0
+// @version     3.5.1
 // @author       RB
 // @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
 // @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E6%8A%A2%E5%8D%95.user.js
-// @description 严格白名单生效（支持锁定单个页面位置或站点）的防风控自动抢单脚本，支持温柔/标准/竞速三档、手慢秒切下一单、错峰防撞车、自动过滤流水不足/流水计算单、零高频写盘
+// @description 严格白名单生效（支持锁定单个页面位置或站点）的防风控自动抢单脚本，支持温柔/标准/竞速三档、通用防误判、手慢秒切下一单、错峰防撞车、自动过滤流水不足/流水计算单、零高频写盘
 // @match       http://*/*
 // @match       https://*/*
 // @run-at      document-start
@@ -26,7 +26,7 @@
   if (window.__rbGentleLoaded) return;
   window.__rbGentleLoaded = true;
 
-  const VERSION = '3.5.0';
+  const VERSION = '3.5.1';
   const HOST = location.host;
   const WHITELIST_KEY = 'rb_whitelist_v33';
   const CFG_GM_KEY = 'rb_cfg_v33_' + HOST;
@@ -240,32 +240,32 @@
     },
     fast: {
       name: '竞速',
-      pollMin: 450,
-      pollMax: 850,
+      pollMin: 250,
+      pollMax: 500,
       breatheEveryMin: 0,
       breatheEveryMax: 0,
       breatheMin: 0,
       breatheMax: 0,
       preClaimMin: 0,
-      preClaimMax: 60,
-      claimGapMin: 1200,
-      claimGapMax: 2200,
-      fullBase: 3000,
-      fullStep: 800,
-      fullMax: 6000,
+      preClaimMax: 40,
+      claimGapMin: 300,
+      claimGapMax: 700,
+      fullBase: 2000,
+      fullStep: 500,
+      fullMax: 4000,
       fullJitter: 0.15,
       keepFreshMin: 25 * 60000,
       keepFreshMax: 35 * 60000,
       idleReload: 20000,
-      domPreClickMin: 100,
-      domPreClickMax: 280,
-      domConfirmMin: 200,
-      domConfirmMax: 450,
-      missRetryMax: 3,
-      missGapMin: 50,
-      missGapMax: 140,
-      failSleepMin: 600,
-      failSleepMax: 1200,
+      domPreClickMin: 80,
+      domPreClickMax: 220,
+      domConfirmMin: 160,
+      domConfirmMax: 360,
+      missRetryMax: 4,
+      missGapMin: 40,
+      missGapMax: 110,
+      failSleepMin: 400,
+      failSleepMax: 900,
       antiCollide: true
     }
   };
@@ -290,7 +290,9 @@
   const TEXTY_RE = /(?:application\/(?:json|javascript|x-javascript|x-www-form-urlencoded)|text\/(?:plain|javascript))/i;
   const FULL_RE = /上限|已达|超出|超过|limit|quota|最多|已满|达到|未完成|先完成|待审核|审核中|尚未完成/i;
   const INSUFF_RE = /流水不足|流水计算|计算流水|核对流水|查流水|流水未达|未达流水|流水异常|流水不符|打码不足|打码量不足|有效投注不足|余额不足|金额不足|额度不足|资金不足|保证金不足|insufficient/i;
-  const MISS_MSG_RE = /已被|手慢|不存在|已领|已抢|失效|结束|抢完|领完/i;
+  const MISS_MSG_RE = /请勿重复|重复操作|重复提交|重复领|处理中|锁定|占用|已被|手慢|不存在|已领|已抢|失效|结束|抢完|领完/i;
+  const FAIL_MSG_RE = /请勿重复|重复操作|重复提交|重复领|手慢|已被(?:抢|领|接|占|锁|处理|其他|他人|别人)|(?:订单|任务|单子)(?:已被|已失效|已结束|已抢|已领|不存在|处理中|锁定)|处理中|锁定|占用|不存在|失效|抢完|领完|失败|错误|异常|不能|不可|无法|拒绝|驳回|上限|已达|超出|超过|已满|最多|不足|无权限|没有权限|权限不足|禁止|封禁|冻结|频繁|过快|风控|验证码|滑块|未登录|请登录|重新登|过期|未授权|error|fail|invalid|denied|duplicate|already/i;
+  const EXPLICIT_OK_MSG_RE = /(?:抢单|接单|领取|认领|操作|提交|请求)成功|^成功$|^ok$|^success$/i;
   const FLOW_WORD_RE = /流水/;
   const FLOW_POS_RE = /流水(?:正常|充足|已达标|达标|通过|满足|够|完成|ok|pass)/i;
   const FLOW_BOOL_KEY_RE = /^(?:is)?(?:flow|turnover|dama|water)(?:insufficient|notenough|lack|short|fail|unmet|needcalc|calc)|^(?:need|show|has)(?:flowcalc|calcflow|checkflow|flowcheck|flowbutton|flowbtn)$/i;
@@ -344,7 +346,7 @@
     try {
       const obj = JSON.parse(norm);
       if (obj && typeof obj === 'object') {
-        const msg = obj.msg || obj.message || obj.error || obj.errMsg || obj.detail || obj.info;
+        const msg = obj.msg || obj.message || obj.error || obj.errMsg || obj.errmsg || obj.detail || obj.info || obj.tips || obj.reason || (typeof obj.data === 'string' ? obj.data : '');
         if (typeof msg === 'string' && msg.trim()) {
           return msg.trim().replace(/\s+/g, ' ').slice(0, 22);
         }
@@ -1241,18 +1243,51 @@
     return candidateIds({ url, method, body }).length > 0;
   }
 
-  function isSuccessRaw(status, text) {
+  function isFailMsgText(msg) {
+    if (typeof msg !== 'string') return false;
+    const s = msg.replace(/\s+/g, ' ').trim();
+    if (!s) return false;
+    if (EXPLICIT_OK_MSG_RE.test(s) && !/不成功|未成功|失败|请勿重复|已被/i.test(s)) return false;
+    return FAIL_MSG_RE.test(s);
+  }
+
+  function isSuccessRaw(status, text, forClaim) {
     if (status < 200 || status >= 300) return false;
     try {
       const d = JSON.parse(text);
       if (d && typeof d === 'object') {
-        if (d.success === false) return false;
+        if (d.success === false || d.ok === false || d.flag === false || d.result === false || d.status === false || d.error === true) return false;
+        if (typeof d.error === 'string' && d.error.trim()) return false;
+        if (typeof d.status === 'string' && /^(?:fail|failed|error|err|false|denied|reject|rejected)$/i.test(d.status.trim())) return false;
+        if (typeof d.result === 'string' && /^(?:fail|failed|error|err|false|denied|reject|rejected)$/i.test(d.result.trim())) return false;
+        if (typeof d.status === 'number' && d.status !== 0 && d.status !== 1 && d.status !== 200 && d.status !== 20000) return false;
         if ('code' in d && d.code !== null && d.code !== undefined) {
-          const c = String(d.code);
-          if (c !== '0' && c !== '200' && c !== '20000' && c.toLowerCase() !== 'ok') return false;
+          const c = String(d.code).trim();
+          const cl = c.toLowerCase();
+          if (c !== '0' && c !== '200' && c !== '20000' && cl !== 'ok' && cl !== 'success') return false;
+        }
+        const errCodeKeys = ['errCode', 'errcode', 'errorCode', 'error_code', 'errno', 'retCode', 'retcode'];
+        for (let i = 0; i < errCodeKeys.length; i++) {
+          const k = errCodeKeys[i];
+          if (k in d && d[k] !== null && d[k] !== undefined && d[k] !== '') {
+            const ec = String(d[k]).trim().toLowerCase();
+            if (ec !== '0' && ec !== '200' && ec !== '20000' && ec !== 'ok' && ec !== 'success') return false;
+          }
+        }
+        if (forClaim && d.data === false) return false;
+        const msgFields = [d.msg, d.message, d.errMsg, d.errmsg, d.detail, d.info, d.tips, d.reason];
+        if (forClaim && typeof d.data === 'string' && d.data.length <= 120) {
+          msgFields.push(d.data);
+        }
+        for (let i = 0; i < msgFields.length; i++) {
+          if (typeof msgFields[i] === 'string' && isFailMsgText(msgFields[i])) return false;
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      if (forClaim && typeof text === 'string' && text.length <= 200 && isFailMsgText(normText(text))) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -1653,7 +1688,7 @@
 
     if (claimLike) {
       const norm = normText(p.respText);
-      const ok = isSuccessRaw(p.status, p.respText);
+      const ok = isSuccessRaw(p.status, p.respText, true);
       const msg = shortMsgOf(p.respText);
       if (ok) {
         registerResult(true, msg || '接单成功', 'ok');
@@ -1852,7 +1887,7 @@
     try {
       const res = await fetchTextT(req.url, req.opts, 15000);
       const norm = normText(res.text);
-      const ok = isSuccessRaw(res.status, res.text);
+      const ok = isSuccessRaw(res.status, res.text, true);
       return {
         id: orderId,
         ok,
@@ -2350,14 +2385,14 @@
           }
 
           const normList = normText(res.text);
-          if (!isSuccessRaw(res.status, res.text) && RISK_RE.test(normList)) {
+          if (!isSuccessRaw(res.status, res.text, false) && RISK_RE.test(normList)) {
             if (await handleRiskThrottle(runId, shortMsgOf(res.text), CAPTCHA_RE.test(normList))) break;
             continue;
           }
 
           let arr = data ? getByPath(data, state.listCfg.arrayPath) : null;
           if (!Array.isArray(arr)) {
-            if (data && isSuccessRaw(res.status, res.text) && !detectArray(data)) {
+            if (data && isSuccessRaw(res.status, res.text, false) && !detectArray(data)) {
               arr = [];
             } else {
               await noteBad(runId, data ? 'shape' : 'net', 'HTTP ' + res.status);
@@ -2501,7 +2536,7 @@
                   state.missSwitchCount++;
                   continue;
                 }
-                await sleep(randInt(250, 500));
+                await sleep(randInt(200, 450));
                 break;
               }
               if (r.full) {
@@ -2526,7 +2561,7 @@
                 break;
               }
 
-              // 业务未抢到：区分“手慢/已被抢”与其他业务报错
+              // 业务未抢到：区分“手慢/已被抢/请勿重复/处理中”与其他业务报错
               registerResult(false, r.short || '未抢到', 'fail');
               if (MISS_MSG_RE.test(r.norm || '')) {
                 state.claimBizBadStreak = 0;
@@ -2883,7 +2918,7 @@
   }
 
   function subText() {
-    if (!state.run.lastAt) return 'v' + VERSION + ' · 过滤流水 · 错峰提速';
+    if (!state.run.lastAt) return 'v' + VERSION + ' · 防误判 · 错峰提速';
     const d = new Date(state.run.lastAt);
     const t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
     const icon = state.run.lastOk === true ? '✓' : (state.run.lastOk === false ? '·' : '');

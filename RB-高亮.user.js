@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name        网页数据高亮对比助手（白名单版）
 // @namespace   https://rb-highlighter.local/
-// @version     2.0.1
+// @version     2.1.0
 // @author       RB
 // @downloadURL  https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E9%AB%98%E4%BA%AE.user.js
 // @updateURL    https://raw.githubusercontent.com/boshi9957-crypto/tool-userscripts/main/RB-%E9%AB%98%E4%BA%AE.user.js
-// @description 仅对白名单网站/页面位置生效的零DOM侵入多词高亮与跨页对比工具，原生支持空格直接拆分多个关键词
+// @description 仅对白名单网站/页面位置生效的零DOM侵入多词高亮与跨页对比工具，支持中文批量精准导入预览、自动过滤碎词、仅亮数据区防误亮
 // @match       http://*/*
 // @match       https://*/*
 // @run-at      document-idle
@@ -27,7 +27,7 @@
   if (window.__rbhlLoaded) return;
   window.__rbhlLoaded = true;
 
-  const VERSION = '2.0';
+  const VERSION = '2.1.0';
   const WHITELIST_KEY = 'rbhl_whitelist_v2';
   const SETTINGS_KEY = 'rbhl_settings_v2';
   const KEYWORDS_KEY = 'rbhl_keywords_v2_' + location.host;
@@ -209,20 +209,25 @@
 
     function defaultSettings() {
       return {
-        splitBySpace: true,       // 默认支持空格直接拆分成多个关键词
+        importMode: 'auto',             // auto（空格/换行/逗号/顿号拆词） | line（仅按行拆词）
+        minImportLen: 2,                // 批量导入最小字数（过滤单字与碎词）
+        skipUiChrome: true,             // 仅亮数据区（跳过导航/菜单/表头/按钮）
+        autoAsciiBoundary: true,        // 纯数字/纯英文自动边界保护，中文词自由匹配
         wholeWord: false,
         caseSensitive: false,
-        smartNumber: true,        // 千分位逗号互通（1,250.00 <-> 1250.00）
+        smartNumber: true,              // 千分位逗号互通（1,250.00 <-> 1250.00）
+        enableSelectionHighlight: false,// 默认关闭网页划词即时高亮，防复制文字时满屏乱亮
+        autoPinSelection: false,        // 默认关闭连续划词自动加词，防误增未导入词
         minLength: 2,
-        gateKeys: [],             // 如 ['Alt'] / []
-        rowHighlight: true,       // 表格命中整行淡底色
-        scrollMarkers: true,      // 右侧滚动条彩色标尺
+        gateKeys: [],
+        rowHighlight: true,             // 表格数据行淡底色
+        scrollMarkers: true,            // 右侧滚动条彩色标尺
         markerDebounce: 250,
         mutationDebounce: 300,
-        crossTabSync: false,      // 跨标签页双屏同步
-        autoPinSelection: false,  // 连续划词自动固定到多词列表
+        crossTabSync: false,            // 跨标签页双屏同步
         selStyleLight: { 'background-color': 'rgba(255, 235, 59, 0.92)', 'color': '#111827' },
-        selStyleDark: { 'background-color': 'rgba(217, 70, 239, 0.78)', 'color': '#ffffff' }
+        selStyleDark: { 'background-color': 'rgba(217, 70, 239, 0.78)', 'color': '#ffffff' },
+        migratedV21: true
       };
     }
 
@@ -236,11 +241,29 @@
       };
     }
 
+    const rawSettings = safeGMGet(SETTINGS_KEY, null);
+    const mergedSettings = Object.assign(defaultSettings(), (rawSettings && typeof rawSettings === 'object') ? rawSettings : {});
+    // 从 v2.0.x 升级时一次性关闭旧版可能误开的自动加词与全页划词，避免继续静默塞词
+    if (!rawSettings || !rawSettings.migratedV21) {
+      mergedSettings.autoPinSelection = false;
+      mergedSettings.enableSelectionHighlight = false;
+      mergedSettings.skipUiChrome = true;
+      mergedSettings.autoAsciiBoundary = true;
+      if (rawSettings && rawSettings.splitBySpace === false) {
+        mergedSettings.importMode = 'line';
+      } else if (!mergedSettings.importMode) {
+        mergedSettings.importMode = 'auto';
+      }
+      mergedSettings.migratedV21 = true;
+      safeGMSet(SETTINGS_KEY, mergedSettings);
+    }
+
     const store = {
-      settings: Object.assign(defaultSettings(), safeGMGet(SETTINGS_KEY, {}) || {}),
+      settings: mergedSettings,
       ui: Object.assign(defaultUi(), safeGMGet(UI_KEY, {}) || {}),
       keywords: [], // { id, text, colorIdx, enabled }
       presets: [],  // { id, name, items: [string] }
+      lastAddedIds: [],
       selText: '',
       selRanges: [],
       kwRanges: new Map(), // id -> Range[]
@@ -285,43 +308,53 @@
     }
 
     // =========================================================================
-    // 3. 关键词拆词引擎（彻底修复空格不生效 Bug，保护引号短语与千分位金额）
+    // 3. 批量关键词拆词与清洗引擎（防碎词、防未闭合引号吞段、去重清洗）
     // =========================================================================
-    const ZERO_WIDTH_RE = /[\u200B\u200C\u200D\uFEFF]/g;
+    const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g;
+    const HAS_CONTENT_RE = /[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9]/;
+    const HAS_CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
+    const LINE_BULLET_RE = /^(?:[\s\u00A0\u3000]*[•·▪▫●○◆◇▶►➤➢\-–—*]+[\s\u00A0\u3000]+|[\s\u00A0\u3000]*\d{1,3}(?:[.、)）][\s\u00A0\u3000]+|[、)）][\s\u00A0\u3000]*(?=[\u4e00-\u9fff\u3400-\u4dbfA-Za-z])))/;
+    const OUTER_PUNCT_START_RE = /^[\s\u00A0\u3000"'“”‘’`,，;；:：、。！？!?|·•]+/;
+    const OUTER_PUNCT_END_RE = /[\s\u00A0\u3000"'“”‘’`,，;；:：、。！？!?|·•]+$/;
 
     function stripZeroWidth(str) {
       return String(str || '').replace(ZERO_WIDTH_RE, '');
     }
 
-    function isThousandComma(str, commaIdx, buf) {
-      // 逗号前必须处于整数部分末尾（如 "1" / "12" / "123" / "-12,345"），且不含小数点
-      if (!/^[+-]?\d+(?:,\d{3})*$/.test(buf)) return false;
-      // 逗号后必须是 3 位数字群 + 可选小数 + 结束或分隔符
-      const after = str.slice(commaIdx + 1);
-      return /^\d{3}(?:,\d{3})*(?:\.\d+)?(?=$|[\s\u00A0\u3000,;；，\t\r\n"”])/.test(after);
+    function cleanTokenText(raw) {
+      let s = stripZeroWidth(raw).replace(/^[\s\u00A0\u3000]+|[\s\u00A0\u3000]+$/g, '');
+      if (!s) return '';
+      s = s.replace(OUTER_PUNCT_START_RE, '').replace(OUTER_PUNCT_END_RE, '');
+      return s.replace(/[ \t\u00A0\u3000]{2,}/g, ' ').trim();
     }
 
-    function parseKeywordsInput(rawText, splitBySpace) {
-      const s = stripZeroWidth(rawText);
-      const useSpace = splitBySpace !== false;
-      const tokens = [];
-      const seen = new Set();
+    function dedupKeyOf(term) {
+      let s = cleanTokenText(term);
+      if (store.settings.smartNumber && /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(s)) {
+        s = s.replace(/,/g, '');
+      }
+      if (!store.settings.caseSensitive) s = s.toLowerCase();
+      return s;
+    }
 
+    function isThousandComma(line, commaIdx, buf) {
+      if (!/^[+-]?\d+(?:,\d{3})*$/.test(buf)) return false;
+      const after = line.slice(commaIdx + 1);
+      return /^\d{3}(?:,\d{3})*(?:\.\d+)?(?=$|[\s\u00A0\u3000,;；，、|\t"”])/.test(after);
+    }
+
+    function splitSingleLineAuto(line) {
+      const out = [];
       let buf = '';
       let inQuote = '';
 
       const flush = () => {
-        const cleaned = buf.replace(/^[\s\u00A0\u3000]+|[\s\u00A0\u3000]+$/g, '');
+        if (buf.trim()) out.push(buf);
         buf = '';
-        if (!cleaned) return;
-        if (!seen.has(cleaned)) {
-          seen.add(cleaned);
-          tokens.push(cleaned);
-        }
       };
 
-      for (let i = 0; i < s.length; i++) {
-        const ch = s[i];
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
         if (inQuote) {
           if ((inQuote === '"' && ch === '"') || (inQuote === '“' && (ch === '”' || ch === '"'))) {
             inQuote = '';
@@ -332,27 +365,26 @@
           continue;
         }
 
+        // 仅当同行内存在成对闭合引号时才启用短语保护，避免未闭合引号吞掉后续内容
         if ((ch === '"' || ch === '“') && !buf.trim()) {
-          inQuote = ch;
-          buf = '';
+          const hasClose = ch === '"'
+            ? line.indexOf('"', i + 1) > i
+            : (line.indexOf('”', i + 1) > i || line.indexOf('"', i + 1) > i);
+          if (hasClose) {
+            inQuote = ch;
+            buf = '';
+            continue;
+          }
           continue;
         }
 
-        // 换行、制表符、中英文分号、中文逗号始终拆词
-        if (ch === '\n' || ch === '\r' || ch === '\t' || ch === ';' || ch === '；' || ch === '，') {
+        if (ch === '\t' || ch === ';' || ch === '；' || ch === '，' || ch === '、' || ch === '|' || ch === ' ' || ch === '\u3000' || ch === '\u00A0') {
           flush();
           continue;
         }
 
-        // 空格（半角空格、全角空格、NBSP）：开启 splitBySpace（默认）时直接拆分多个关键词
-        if (useSpace && (ch === ' ' || ch === '\u3000' || ch === '\u00A0')) {
-          flush();
-          continue;
-        }
-
-        // 英文逗号：保护千分位金额（如 1,250.00），其余作为分隔符
         if (ch === ',') {
-          if (isThousandComma(s, i, buf)) {
+          if (isThousandComma(line, i, buf)) {
             buf += ch;
           } else {
             flush();
@@ -363,11 +395,49 @@
         buf += ch;
       }
       flush();
-      return tokens;
+      return out;
+    }
+
+    function parseKeywordsDetailed(rawText, existingKeySet) {
+      const mode = store.settings.importMode === 'line' ? 'line' : 'auto';
+      const minLen = Math.max(1, Math.min(6, Number(store.settings.minImportLen) || 2));
+      const normalized = stripZeroWidth(rawText).replace(/\r\n?/g, '\n');
+      const lines = normalized.split('\n');
+
+      const tokens = [];
+      const seen = new Set(existingKeySet || []);
+      let filteredCount = 0;
+      let dupCount = 0;
+
+      for (let li = 0; li < lines.length; li++) {
+        let line = lines[li].replace(/^[\s\u00A0\u3000]+|[\s\u00A0\u3000]+$/g, '');
+        if (!line) continue;
+        line = line.replace(LINE_BULLET_RE, '');
+        if (!line) continue;
+
+        const rawItems = mode === 'line' ? [line] : splitSingleLineAuto(line);
+        for (let i = 0; i < rawItems.length; i++) {
+          const cleaned = cleanTokenText(rawItems[i]);
+          if (!cleaned) continue;
+          if (!HAS_CONTENT_RE.test(cleaned) || cleaned.length < minLen || cleaned.length > 120) {
+            filteredCount++;
+            continue;
+          }
+          const dk = dedupKeyOf(cleaned);
+          if (seen.has(dk)) {
+            dupCount++;
+            continue;
+          }
+          seen.add(dk);
+          tokens.push(cleaned);
+        }
+      }
+
+      return { tokens, filteredCount, dupCount };
     }
 
     // =========================================================================
-    // 4. 匹配正则构建（支持 &nbsp;/多空格归一化 + 千分位双向互通 + 整词边界）
+    // 4. 匹配正则构建（行内空白归一化 + 千分位互通 + 纯数字/英文自动边界防误亮）
     // =========================================================================
     function escapeRegex(s) {
       return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -379,7 +449,6 @@
       const sign = m[1] ? escapeRegex(m[1]) : '';
       const digits = m[2].replace(/,/g, '');
       const dec = m[3] ? escapeRegex(m[3]) : '';
-      // 按千位从右向左分组，组间允许可选逗号
       const parts = [];
       for (let i = digits.length; i > 0; i -= 3) {
         parts.unshift(digits.slice(Math.max(0, i - 3), i));
@@ -396,16 +465,17 @@
         pat = buildSmartNumberPattern(term);
       }
       if (!pat) {
-        // 先按任意空白切段，各段转义后再用宽松空白 [\s\u00A0\u3000]+ 连接，解决 &nbsp; 与多空格匹配失败
-        const segs = term.split(/[\s\u00A0\u3000]+/).filter(Boolean);
+        // 仅允许行内空白匹配（不跨换行符），避免无关多行拼接误亮
+        const segs = term.split(/[ \t\u00A0\u3000]+/).filter(Boolean);
         if (!segs.length) return null;
-        pat = segs.map(escapeRegex).join('[\\s\\u00A0\\u3000]+');
+        pat = segs.map(escapeRegex).join('[ \\t\\u00A0\\u3000]+');
       }
 
       try {
         return {
           re: new RegExp(pat, opts.caseSensitive ? 'g' : 'gi'),
           term,
+          hasCjk: HAS_CJK_RE.test(term),
           startsAsciiWord: /^[A-Za-z0-9_]/.test(term),
           endsAsciiWord: /[A-Za-z0-9_]$/.test(term),
           startsDigit: /^[+-]?\d/.test(term),
@@ -420,20 +490,42 @@
       if (matcher.startsAsciiWord && startIdx > 0) {
         const prev = text[startIdx - 1];
         if (/[A-Za-z0-9_]/.test(prev)) return false;
-        if (matcher.startsDigit && prev === '.' && startIdx > 1 && /\d/.test(text[startIdx - 2])) return false;
+        if (matcher.startsDigit && (prev === '.' || prev === ',') && startIdx > 1 && /\d/.test(text[startIdx - 2])) return false;
       }
       if (matcher.endsAsciiWord && endIdx < text.length) {
         const next = text[endIdx];
         if (/[A-Za-z0-9_]/.test(next)) return false;
-        if (matcher.endsDigit && next === '.' && endIdx + 1 < text.length && /\d/.test(text[endIdx + 1])) return false;
+        if (matcher.endsDigit && (next === '.' || next === ',') && endIdx + 1 < text.length && /\d/.test(text[endIdx + 1])) return false;
       }
       return true;
     }
 
     // =========================================================================
-    // 5. 零 DOM 侵入 CSS Custom Highlight API 引擎
+    // 5. 零 DOM 侵入 CSS Custom Highlight API 引擎（仅亮数据区 + 隐藏节点严控）
     // =========================================================================
     const SUPPORTS_CSS_HL = (typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight !== 'undefined');
+
+    const SKIP_TAGS = new Set([
+      'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE',
+      'TEXTAREA', 'INPUT', 'SELECT', 'OPTION',
+      'SVG', 'CANVAS', 'AUDIO', 'VIDEO', 'IFRAME'
+    ]);
+
+    const CHROME_SKIP_SELECTOR = [
+      'header', 'nav', 'aside', 'footer', 'thead', 'tfoot', 'th', 'button',
+      '[role="navigation"]', '[role="menubar"]', '[role="menu"]', '[role="menuitem"]',
+      '[role="tablist"]', '[role="tab"]', '[role="toolbar"]', '[role="banner"]',
+      '[role="contentinfo"]', '[role="button"]', '[role="columnheader"]',
+      '.el-menu', '.ant-menu', '.el-aside', '.ant-layout-sider',
+      '.el-header', '.ant-layout-header', '.el-footer', '.ant-layout-footer',
+      '.el-pagination', '.ant-pagination', '.el-breadcrumb', '.ant-breadcrumb',
+      '.el-tabs__header', '.ant-tabs-nav',
+      '.el-table__header-wrapper', '.el-table__header', '.ant-table-thead', '.vxe-table--header-wrapper',
+      '.el-button', '.ant-btn',
+      '.el-dropdown-menu', '.ant-dropdown-menu',
+      '.el-select-dropdown', '.ant-select-dropdown',
+      '.el-picker-panel', '.ant-picker-dropdown'
+    ].join(',');
 
     function isPageDark() {
       try {
@@ -463,9 +555,11 @@
       let css = `
         ::highlight(rbhl-sel) { background-color: ${selBg}; color: ${selFg}; }
         ::highlight(rbhl-active) { background-color: #ef4444; color: #ffffff; }
-        tr[data-rbhl-row="1"] > td, tr[data-rbhl-row="1"] > th, tr[data-rbhl-row="1"] {
+        tr[data-rbhl-row="1"] > td {
           background-color: ${dark ? 'rgba(16, 185, 129, 0.16)' : 'rgba(236, 253, 245, 0.88)'} !important;
-          box-shadow: inset 3px 0 0 0 rgba(16, 185, 129, 0.7);
+        }
+        tr[data-rbhl-row="1"] > td:first-child {
+          box-shadow: inset 3px 0 0 0 rgba(16, 185, 129, 0.72);
         }
       `;
       for (let i = 0; i < pal.length; i++) {
@@ -489,33 +583,58 @@
       }
     }
 
-    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'SVG', 'CANVAS', 'AUDIO', 'VIDEO', 'IFRAME']);
-
-    function isNodeVisible(el) {
-      if (!el) return false;
-      if (el.id === '__rbhl_root' || (el.closest && el.closest('#__rbhl_root, #__rbHost'))) return false;
-      if (el.isContentEditable) return false;
-      const st = getComputedStyle(el);
-      return st.display !== 'none' && st.visibility !== 'hidden';
+    function isSafeDataRow(tr) {
+      if (!tr || tr.tagName !== 'TR') return false;
+      if (tr.closest && tr.closest('thead, tfoot, .el-table__header-wrapper, .ant-table-thead, .vxe-table--header-wrapper')) return false;
+      if (tr.querySelector && (tr.querySelector(':scope > th') || tr.querySelector('table'))) return false;
+      return true;
     }
 
     function collectTextNodes() {
       const out = [];
       if (!document.body) return out;
+      const skipChrome = !!store.settings.skipUiChrome;
+      const parentCache = new Map();
+
+      const checkParentAllowed = (el) => {
+        if (!el) return false;
+        const cached = parentCache.get(el);
+        if (cached !== undefined) return cached;
+
+        let ok = true;
+        if (el.id === '__rbhl_root' || el.id === '__rbHost' || el.isContentEditable) {
+          ok = false;
+        } else if (el.closest && el.closest('#__rbhl_root, #__rbHost, [aria-hidden="true"], [hidden]')) {
+          ok = false;
+        } else if (skipChrome && el.closest && el.closest(CHROME_SKIP_SELECTOR)) {
+          ok = false;
+        } else if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+          // 一次性排除所有自身或祖先 display:none / 隐藏标签页 / 零尺寸节点
+          ok = false;
+        } else {
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity) === 0) {
+            ok = false;
+          }
+        }
+        parentCache.set(el, ok);
+        return ok;
+      };
+
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
           const val = node.nodeValue;
           if (!val || !val.trim()) return NodeFilter.FILTER_REJECT;
           const p = node.parentElement;
           if (!p || SKIP_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
-          if (p.id === '__rbhl_root' || p.id === '__rbHost') return NodeFilter.FILTER_REJECT;
-          if (p.isContentEditable) return NodeFilter.FILTER_REJECT;
+          if (p.id === '__rbhl_root' || p.id === '__rbHost' || p.isContentEditable) return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_ACCEPT;
         }
       });
+
       let n;
       while ((n = walker.nextNode())) {
-        if (isNodeVisible(n.parentElement)) out.push(n);
+        if (checkParentAllowed(n.parentElement)) out.push(n);
       }
       return out;
     }
@@ -559,6 +678,7 @@
 
       const opts = {
         wholeWord: !!store.settings.wholeWord,
+        autoAsciiBoundary: store.settings.autoAsciiBoundary !== false,
         caseSensitive: !!store.settings.caseSensitive,
         smartNumber: !!store.settings.smartNumber
       };
@@ -574,12 +694,14 @@
         }
       }
 
-      const selMatcher = store.selText ? buildKeywordRegex(store.selText, opts) : null;
+      const selMatcher = (store.settings.enableSelectionHighlight && store.selText)
+        ? buildKeywordRegex(store.selText, opts)
+        : null;
 
       if (!kwMatchers.length && !selMatcher) {
         store.totalHits = 0;
         renderMarkersSoon();
-        renderPanelSoon();
+        updateCountsInPlace();
         return;
       }
 
@@ -590,6 +712,7 @@
 
       const scanMatcherOnNode = (node, text, matcher, outArr, bucketArr) => {
         matcher.re.lastIndex = 0;
+        const needBoundary = opts.wholeWord || (opts.autoAsciiBoundary && !matcher.hasCjk);
         let m;
         while ((m = matcher.re.exec(text)) !== null) {
           if (m[0].length === 0) {
@@ -598,7 +721,7 @@
           }
           const start = m.index;
           const end = start + m[0].length;
-          if (opts.wholeWord && !checkWholeWordBoundary(text, start, end, matcher)) {
+          if (needBoundary && !checkWholeWordBoundary(text, start, end, matcher)) {
             continue;
           }
           try {
@@ -610,7 +733,7 @@
             total++;
             if (store.settings.rowHighlight && node.parentElement) {
               const tr = node.parentElement.closest('tr');
-              if (tr) matchedRows.add(tr);
+              if (tr && isSafeDataRow(tr)) matchedRows.add(tr);
             }
           } catch (e) {}
         }
@@ -649,7 +772,7 @@
 
       store.totalHits = total;
       renderMarkersSoon();
-      renderPanelSoon();
+      updateCountsInPlace();
     }
 
     // =========================================================================
@@ -698,7 +821,7 @@
     }
 
     // =========================================================================
-    // 7. 划词 / 双击即时高亮 + 跨标签页双屏同步（低频仅在用户操作时写入）
+    // 7. 划词高亮（默认关闭防误触发）+ 跨标签页双屏同步 + 批量导入
     // =========================================================================
     function checkGateKeys(e) {
       const gates = Array.isArray(store.settings.gateKeys) ? store.settings.gateKeys : [];
@@ -724,38 +847,40 @@
     }
 
     function addKeywordsBatch(rawText, fromSync) {
-      const tokens = parseKeywordsInput(rawText, store.settings.splitBySpace);
-      if (!tokens.length) return 0;
-      const existing = new Set(store.keywords.map((k) => k.text));
-      let added = 0;
-      for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (existing.has(t)) continue;
-        existing.add(t);
+      const existingKeys = new Set(store.keywords.map((k) => dedupKeyOf(k.text)));
+      const parsed = parseKeywordsDetailed(rawText, existingKeys);
+      const addedIds = [];
+
+      for (let i = 0; i < parsed.tokens.length; i++) {
+        const id = 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6) + '_' + i;
         store.keywords.push({
-          id: 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6) + '_' + i,
-          text: t,
+          id,
+          text: parsed.tokens[i],
           colorIdx: store.keywords.length % 10,
           enabled: true
         });
-        added++;
+        addedIds.push(id);
       }
-      if (added > 0) {
+
+      if (addedIds.length > 0) {
+        store.lastAddedIds = addedIds;
         saveKeywords();
+        renderPanel();
         recalcHighlights();
         if (!fromSync) broadcastSync({ kind: 'keywords', keywords: store.keywords });
       }
-      return added;
+      return { added: addedIds.length, filtered: parsed.filteredCount, dup: parsed.dupCount };
     }
 
     function handlePageSelection(e) {
+      if (!store.settings.enableSelectionHighlight) return;
       if (e.target && e.target.closest && e.target.closest('#__rbhl_root, #__rbHost')) return;
       if (store.recordingGate) return;
       if (!checkGateKeys(e)) return;
 
       const sel = window.getSelection();
       const raw = sel ? sel.toString() : '';
-      const cleaned = stripZeroWidth(raw).replace(/^[\s\u00A0\u3000]+|[\s\u00A0\u3000]+$/g, '');
+      const cleaned = cleanTokenText(raw);
 
       if (!cleaned) {
         store.pinCandidate = '';
@@ -770,27 +895,30 @@
         return;
       }
 
-      if (cleaned.length < (Number(store.settings.minLength) || 1) || cleaned.length > 160) {
+      if (!HAS_CONTENT_RE.test(cleaned) || cleaned.length < (Number(store.settings.minLength) || 2) || cleaned.length > 100) {
         store.pinCandidate = '';
         store.pinPos = null;
         renderPinButton();
         return;
       }
 
-      // 若开启“连续划词自动固定”，直接累加为独立彩色词条
       if (store.settings.autoPinSelection) {
         store.selText = '';
         store.pinCandidate = '';
         store.pinPos = null;
-        const exists = store.keywords.some((k) => k.text === cleaned);
+        const dk = dedupKeyOf(cleaned);
+        const exists = store.keywords.some((k) => dedupKeyOf(k.text) === dk);
         if (!exists) {
+          const id = 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
           store.keywords.push({
-            id: 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+            id,
             text: cleaned,
             colorIdx: store.keywords.length % 10,
             enabled: true
           });
+          store.lastAddedIds = [id];
           saveKeywords();
+          renderPanel();
           broadcastSync({ kind: 'keywords', keywords: store.keywords });
         }
         recalcHighlights();
@@ -804,7 +932,6 @@
         broadcastSync({ kind: 'sel', text: cleaned });
       }
 
-      // 在选区附近显示极简“固定高亮”小按钮
       try {
         if (sel && sel.rangeCount > 0) {
           const rect = sel.getRangeAt(0).getBoundingClientRect();
@@ -818,8 +945,8 @@
       } catch (err) {}
     }
 
-    document.addEventListener('mouseup', (e) => setTimeout(() => handlePageSelection(e), 20), true);
-    document.addEventListener('dblclick', (e) => setTimeout(() => handlePageSelection(e), 20), true);
+    document.addEventListener('mouseup', (e) => setTimeout(() => handlePageSelection(e), 25), true);
+    document.addEventListener('dblclick', (e) => setTimeout(() => handlePageSelection(e), 25), true);
     document.addEventListener('keydown', (e) => {
       if (store.recordingGate) {
         e.preventDefault();
@@ -859,7 +986,7 @@
       if (typeof GM_addValueChangeListener === 'function') {
         GM_addValueChangeListener(SYNC_KEY, (_name, _oldVal, newVal) => {
           if (!store.settings.crossTabSync || !newVal || newVal.sender === TAB_UID) return;
-          if (newVal.kind === 'sel') {
+          if (newVal.kind === 'sel' && store.settings.enableSelectionHighlight) {
             store.selText = String(newVal.text || '');
             recalcHighlights();
             if (store.selText) {
@@ -874,6 +1001,7 @@
               enabled: k.enabled !== false
             })).filter((k) => k.text);
             saveKeywords();
+            renderPanel();
             recalcHighlights();
             showSyncToast(`跨页词单已同步（本页共命中 ${store.totalHits} 处）`, null);
           }
@@ -888,7 +1016,7 @@
       :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
       * { box-sizing: border-box; }
       .panel {
-        position: fixed; z-index: 2147483641; width: 296px; max-height: 78vh;
+        position: fixed; z-index: 2147483641; width: 304px; max-height: 80vh;
         background: #ffffff; color: #1f2937; border-radius: 16px;
         border: 1px solid #e2e8f0;
         box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
@@ -921,7 +1049,7 @@
         background: #f8fafc; border-bottom: 1px solid #f1f5f9;
       }
       .tab {
-        border: none; border-radius: 8px; padding: 5px 0; font-size: 11.5px; font-weight: 600;
+        border: 1px solid transparent; border-radius: 8px; padding: 5px 0; font-size: 11.5px; font-weight: 600;
         background: transparent; color: #64748b; cursor: pointer; transition: all 0.16s;
       }
       .tab.active {
@@ -934,8 +1062,8 @@
       }
       .pill-toggle {
         flex: 1; border: 1px solid #e2e8f0; background: #f8fafc; color: #475569;
-        border-radius: 9px; padding: 5px 6px; font-size: 11px; font-weight: 600; cursor: pointer;
-        transition: all 0.16s; text-align: center;
+        border-radius: 9px; padding: 5px 4px; font-size: 11px; font-weight: 600; cursor: pointer;
+        transition: all 0.16s; text-align: center; white-space: nowrap;
       }
       .pill-toggle.on {
         background: rgba(34, 197, 94, 0.18); color: #15803d;
@@ -944,16 +1072,30 @@
       }
       .input-box { display: flex; flex-direction: column; gap: 6px; }
       .kw-ta {
-        width: 100%; min-height: 54px; max-height: 110px; resize: vertical;
+        width: 100%; min-height: 58px; max-height: 120px; resize: vertical;
         border: 1px solid #cbd5e1; border-radius: 10px; padding: 7px 9px;
         font-size: 12px; color: #0f172a; background: #ffffff; outline: none; line-height: 1.45;
         font-family: inherit;
       }
       .kw-ta:focus { border-color: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.15); }
-      .btn-row { display: flex; gap: 6px; }
+      .preview-bar {
+        font-size: 11px; line-height: 1.4; color: #475569; background: #f8fafc;
+        border: 1px dashed #cbd5e1; border-radius: 8px; padding: 5px 8px; display: none;
+        word-break: break-all;
+      }
+      .preview-bar.show { display: block; }
+      .preview-bar b { color: #15803d; }
+      .preview-warn { color: #b45309; }
+      .btn-row { display: flex; gap: 5px; align-items: center; }
+      .mode-btn {
+        border: 1px solid #cbd5e1; background: #f8fafc; color: #334155;
+        border-radius: 9px; padding: 6px 7px; font-size: 11px; font-weight: 600;
+        cursor: pointer; white-space: nowrap; flex-shrink: 0;
+      }
+      .mode-btn:hover { background: #e2e8f0; color: #0f172a; }
       .glass-btn {
         flex: 1; border-radius: 10px; padding: 7px 10px; font-size: 12px; font-weight: 700;
-        cursor: pointer; transition: all 0.16s;
+        cursor: pointer; transition: all 0.16s; white-space: nowrap;
         background: linear-gradient(135deg, rgba(34, 197, 94, 0.86), rgba(16, 185, 129, 0.86));
         color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.45);
         box-shadow: 0 4px 12px rgba(16, 185, 129, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.35);
@@ -963,6 +1105,7 @@
       .sub-btn {
         border: 1px solid #e2e8f0; background: #ffffff; color: #475569;
         border-radius: 9px; padding: 5px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+        white-space: nowrap;
       }
       .sub-btn:hover { background: #f1f5f9; color: #0f172a; }
       .sub-btn.danger:hover { background: #fef2f2; color: #dc2626; border-color: #fecaca; }
@@ -986,6 +1129,7 @@
         width: 100%; flex-shrink: 0;
       }
       .kw-item.off { opacity: 0.5; }
+      .kw-item.is-hidden { display: none !important; }
       .dot {
         width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; cursor: pointer;
         border: 1.5px solid rgba(15, 23, 42, 0.16);
@@ -1008,14 +1152,15 @@
       .mini-btn:hover { background: #e2e8f0; color: #0f172a; }
       .mini-btn.del:hover { background: #fef2f2; color: #dc2626; border-color: #fecaca; }
       .empty { text-align: center; font-size: 11.5px; color: #94a3b8; padding: 18px 8px; }
+      .empty.is-hidden { display: none; }
       .tip { font-size: 11px; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 5px 8px; }
       .set-row {
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
         font-size: 12px; color: #334155; padding: 4px 0; border-bottom: 1px dashed #f1f5f9;
       }
       .set-row input[type="checkbox"] { accent-color: #16a34a; width: 15px; height: 15px; cursor: pointer; }
-      .set-row input[type="number"], .set-row input[type="range"], .set-row input[type="text"] {
-        border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 6px; font-size: 11.5px;
+      .set-row input[type="number"], .set-row input[type="range"], .set-row input[type="text"], .set-row select {
+        border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 6px; font-size: 11.5px; background: #fff;
       }
       .wl-item {
         display: flex; align-items: center; justify-content: space-between; gap: 6px;
@@ -1073,9 +1218,9 @@
 
     let rootHost = null;
     let shadowRoot = null;
-    let panelRenderTimer = null;
     let markerRenderTimer = null;
     let toastTimer = null;
+    let tipTimer = null;
 
     function ensureRoot() {
       if (!document.body && !document.documentElement) return false;
@@ -1106,14 +1251,18 @@
           store.pinCandidate = '';
           store.pinPos = null;
           store.selText = '';
-          if (!store.keywords.some((k) => k.text === t)) {
+          const dk = dedupKeyOf(t);
+          if (!store.keywords.some((k) => dedupKeyOf(k.text) === dk)) {
+            const id = 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
             store.keywords.push({
-              id: 'kw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+              id,
               text: t,
               colorIdx: store.keywords.length % 10,
               enabled: true
             });
+            store.lastAddedIds = [id];
             saveKeywords();
+            renderPanel();
             broadcastSync({ kind: 'keywords', keywords: store.keywords });
           }
           recalcHighlights();
@@ -1151,7 +1300,7 @@
       if (!shadowRoot) return;
       const btn = shadowRoot.getElementById('rbhlPin');
       if (!btn) return;
-      if (store.pinCandidate && store.pinPos) {
+      if (store.settings.enableSelectionHighlight && store.pinCandidate && store.pinPos) {
         btn.style.left = store.pinPos.x + 'px';
         btn.style.top = store.pinPos.y + 'px';
         btn.style.display = 'block';
@@ -1162,13 +1311,21 @@
 
     function setTip(msg) {
       store.statusTip = msg;
-      renderPanelSoon();
-      setTimeout(() => {
+      const tipEl = shadowRoot && shadowRoot.getElementById('rbhlTip');
+      if (tipEl) {
+        tipEl.textContent = msg;
+        tipEl.style.display = msg ? 'block' : 'none';
+      } else {
+        renderPanel();
+      }
+      if (tipTimer) clearTimeout(tipTimer);
+      tipTimer = setTimeout(() => {
         if (store.statusTip === msg) {
           store.statusTip = '';
-          renderPanelSoon();
+          const el = shadowRoot && shadowRoot.getElementById('rbhlTip');
+          if (el) el.style.display = 'none';
         }
-      }, 2400);
+      }, 2800);
     }
 
     function copyText(txt, tipMsg) {
@@ -1211,7 +1368,7 @@
       bar.style.display = 'block';
       const docH = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 1, 1);
       const pal = getPalette();
-      const buckets = new Map(); // pxBucket -> { color, range }
+      const buckets = new Map();
 
       const addRanges = (ranges, color) => {
         for (let i = 0; i < ranges.length; i++) {
@@ -1256,11 +1413,11 @@
     }
 
     function applyPos(el) {
-      const w = store.ui.collapsed ? 46 : 300;
+      const w = store.ui.collapsed ? 46 : 308;
       const h = store.ui.collapsed ? 46 : 260;
       const maxX = Math.max(8, window.innerWidth - w - 8);
       const maxY = Math.max(8, window.innerHeight - h - 8);
-      if (store.ui.x === null || store.ui.x === undefined) {
+      if (store.ui.x === null || store.ui.y === undefined) {
         el.style.left = 'auto';
         el.style.right = '16px';
         el.style.top = Math.min(maxY, Math.max(8, Number(store.ui.y) || 90)) + 'px';
@@ -1273,44 +1430,83 @@
       }
     }
 
+    function updateImportPreview() {
+      if (!shadowRoot) return;
+      const ta = shadowRoot.getElementById('rbhlInput');
+      const pv = shadowRoot.getElementById('rbhlPreview');
+      if (!ta || !pv) return;
+      const val = ta.value;
+      if (!val || !val.trim()) {
+        pv.classList.remove('show');
+        pv.innerHTML = '';
+        return;
+      }
+      const existingKeys = new Set(store.keywords.map((k) => dedupKeyOf(k.text)));
+      const res = parseKeywordsDetailed(val, existingKeys);
+      const sample = res.tokens.slice(0, 5).map(escHtml).join(' · ') + (res.tokens.length > 5 ? ' ...' : '');
+      const extraParts = [];
+      if (res.filteredCount > 0) extraParts.push(`滤除 ${res.filteredCount} 个碎词/符号`);
+      if (res.dupCount > 0) extraParts.push(`去重 ${res.dupCount} 个`);
+      const extraStr = extraParts.length ? ` <span class="preview-warn">（${extraParts.join('，')}）</span>` : '';
+
+      if (res.tokens.length > 0) {
+        pv.innerHTML = `预览：将导入 <b>${res.tokens.length}</b> 个词${extraStr}<br><span style="color:#334155;">${sample}</span>`;
+      } else {
+        pv.innerHTML = `<span class="preview-warn">暂无可导入新词${extraStr}（可切换拆词方式或在设置调低最小字数）</span>`;
+      }
+      pv.classList.add('show');
+    }
+
+    // 后台刷新时仅原地更新数字与筛选显隐，绝不重建面板 DOM、绝不弹回滚动条
     function updateCountsInPlace() {
       if (!shadowRoot) return;
       const badge = shadowRoot.querySelector('.badge-total');
       if (badge) badge.textContent = store.totalHits + ' 处';
       const orbN = shadowRoot.querySelector('.orb-n');
       if (orbN) orbN.textContent = String(store.totalHits);
+
+      let hitKws = 0;
+      let missKws = 0;
+      let visibleRows = 0;
       const rows = shadowRoot.querySelectorAll('.kw-item[data-kwid]');
       for (let i = 0; i < rows.length; i++) {
-        const id = rows[i].getAttribute('data-kwid');
-        const cntEl = rows[i].querySelector('.cnt');
-        if (!cntEl) continue;
+        const row = rows[i];
+        const id = row.getAttribute('data-kwid');
         const cnt = (store.kwRanges.get(id) || []).length;
-        cntEl.textContent = String(cnt);
-        cntEl.className = 'cnt ' + (cnt > 0 ? 'hit' : 'miss');
+        if (cnt > 0) hitKws++;
+        else missKws++;
+
+        const cntEl = row.querySelector('.cnt');
+        if (cntEl) {
+          cntEl.textContent = String(cnt);
+          cntEl.className = 'cnt ' + (cnt > 0 ? 'hit' : 'miss');
+        }
+        const show = store.ui.filter === 'all' || (store.ui.filter === 'hit' ? cnt > 0 : cnt === 0);
+        row.classList.toggle('is-hidden', !show);
+        if (show) visibleRows++;
+      }
+
+      const fAll = shadowRoot.getElementById('rbhlFAll');
+      const fHit = shadowRoot.getElementById('rbhlFHit');
+      const fMiss = shadowRoot.getElementById('rbhlFMiss');
+      if (fAll) fAll.textContent = `全部(${store.keywords.length})`;
+      if (fHit) fHit.textContent = `命中(${hitKws})`;
+      if (fMiss) fMiss.textContent = `未命中(${missKws})`;
+
+      const emptyEl = shadowRoot.getElementById('rbhlEmpty');
+      if (emptyEl) {
+        emptyEl.classList.toggle('is-hidden', visibleRows > 0);
+        emptyEl.textContent = store.keywords.length
+          ? '当前筛选下无词条'
+          : '粘贴多个中文关键词（支持空格/换行/顿号），实时预览无碎词';
       }
     }
 
-    function renderPanelSoon() {
-      if (panelRenderTimer) return;
-      panelRenderTimer = setTimeout(() => {
-        panelRenderTimer = null;
-        renderPanel(false);
-      }, 100);
-    }
-
-    function renderPanel(force) {
+    function renderPanel() {
       if (!ensureRoot()) return;
       const box = shadowRoot.getElementById('rbhlBox');
       if (!box) return;
 
-      // 用户正在面板输入框打字时，后台表格刷新仅原地更新命中数字，绝不抢焦点或打断输入
-      const ae = shadowRoot.activeElement;
-      if (force === false && ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) {
-        updateCountsInPlace();
-        return;
-      }
-
-      // 保留输入框草稿内容，避免重绘丢字
       const oldTa = shadowRoot.getElementById('rbhlInput');
       const draftVal = oldTa ? oldTa.value : '';
 
@@ -1325,56 +1521,66 @@
       let bodyHtml = '';
 
       if (store.ui.tab === 'main') {
-        const filtered = store.keywords.filter((kw) => {
-          const cnt = (store.kwRanges.get(kw.id) || []).length;
-          if (store.ui.filter === 'hit') return cnt > 0;
-          if (store.ui.filter === 'miss') return cnt === 0;
-          return true;
-        });
+        let hitKws = 0;
+        let missKws = 0;
+        let visibleRows = 0;
 
-        const listHtml = filtered.length
-          ? filtered.map((kw) => {
-            const cnt = (store.kwRanges.get(kw.id) || []).length;
-            const dotColor = pal[kw.colorIdx % 10].dot;
-            return `
-              <div class="kw-item ${kw.enabled ? '' : 'off'}" data-kwid="${escHtml(kw.id)}">
-                <span class="dot" style="background:${dotColor}" data-act="kw-color" title="切换颜色"></span>
-                <span class="kw-txt" data-act="kw-next" title="${escHtml(kw.text)}">${escHtml(kw.text)}</span>
-                <span class="cnt ${cnt > 0 ? 'hit' : 'miss'}">${cnt}</span>
-                <button class="mini-btn" data-act="kw-prev" title="上一个">↑</button>
-                <button class="mini-btn" data-act="kw-next" title="下一个">↓</button>
-                <button class="mini-btn" data-act="kw-toggle" title="${kw.enabled ? '停用' : '启用'}">${kw.enabled ? '✓' : '○'}</button>
-                <button class="mini-btn del" data-act="kw-del" title="删除">×</button>
-              </div>`;
-          }).join('')
-          : `<div class="empty">${store.keywords.length ? '当前筛选下无词条' : '输入多个词（直接用空格分隔即可）或划选网页文字'}</div>`;
+        const listHtml = store.keywords.map((kw) => {
+          const cnt = (store.kwRanges.get(kw.id) || []).length;
+          if (cnt > 0) hitKws++;
+          else missKws++;
+          const show = store.ui.filter === 'all' || (store.ui.filter === 'hit' ? cnt > 0 : cnt === 0);
+          if (show) visibleRows++;
+          const dotColor = pal[kw.colorIdx % 10].dot;
+          return `
+            <div class="kw-item ${kw.enabled ? '' : 'off'} ${show ? '' : 'is-hidden'}" data-kwid="${escHtml(kw.id)}">
+              <span class="dot" style="background:${dotColor}" data-act="kw-color" title="切换颜色"></span>
+              <span class="kw-txt" data-act="kw-next" title="${escHtml(kw.text)}">${escHtml(kw.text)}</span>
+              <span class="cnt ${cnt > 0 ? 'hit' : 'miss'}">${cnt}</span>
+              <button class="mini-btn" data-act="kw-prev" title="上一个">↑</button>
+              <button class="mini-btn" data-act="kw-next" title="下一个">↓</button>
+              <button class="mini-btn" data-act="kw-toggle" title="${kw.enabled ? '停用' : '启用'}">${kw.enabled ? '✓' : '○'}</button>
+              <button class="mini-btn del" data-act="kw-del" title="删除">×</button>
+            </div>`;
+        }).join('');
+
+        const modeLabel = store.settings.importMode === 'line' ? '仅按行' : '自动拆词';
+        const undoBtnHtml = store.lastAddedIds.length
+          ? `<button class="sub-btn" data-act="undo-import" title="撤销最近一次批量导入的 ${store.lastAddedIds.length} 个词">撤销</button>`
+          : '';
 
         bodyHtml = `
           <div class="quick-bar">
-            <button class="pill-toggle ${store.settings.crossTabSync ? 'on' : ''}" data-act="toggle-sync">🔗 跨页同步${store.settings.crossTabSync ? ' 开' : ''}</button>
-            <button class="pill-toggle ${store.settings.autoPinSelection ? 'on' : ''}" data-act="toggle-autopin">📌 连续划词${store.settings.autoPinSelection ? ' 开' : ''}</button>
+            <button class="pill-toggle ${store.settings.skipUiChrome ? 'on' : ''}" data-act="toggle-chrome" title="跳过菜单/表头/按钮，避免无关区域乱亮">🛡 仅亮数据区${store.settings.skipUiChrome ? '' : ' 关'}</button>
             <button class="pill-toggle ${store.settings.rowHighlight ? 'on' : ''}" data-act="toggle-row">▤ 整行${store.settings.rowHighlight ? ' 开' : ''}</button>
+            <button class="pill-toggle ${store.settings.crossTabSync ? 'on' : ''}" data-act="toggle-sync">🔗 同步${store.settings.crossTabSync ? ' 开' : ''}</button>
           </div>
           <div class="input-box">
-            <textarea class="kw-ta" id="rbhlInput" placeholder="支持空格 / 换行 / 逗号分隔多个词；带空格短语可用双引号，如 &quot;Order 1024&quot;">${escHtml(draftVal)}</textarea>
+            <textarea class="kw-ta" id="rbhlInput" placeholder="批量粘贴中文词汇或关键词（Enter 换行，Ctrl+Enter 快捷导入）">${escHtml(draftVal)}</textarea>
+            <div class="preview-bar" id="rbhlPreview"></div>
             <div class="btn-row">
+              <button class="mode-btn" id="rbhlModeBtn" data-act="toggle-import-mode" title="切换拆词方式：自动拆词（空格/换行/顿号/逗号）或 仅按行">${modeLabel}</button>
               <button class="glass-btn" data-act="add-kws">添加并高亮</button>
+              ${undoBtnHtml}
               <button class="sub-btn danger" data-act="clear-kws">清空</button>
             </div>
           </div>
-          ${store.statusTip ? `<div class="tip">${escHtml(store.statusTip)}</div>` : ''}
+          <div class="tip" id="rbhlTip" style="display:${store.statusTip ? 'block' : 'none'};">${escHtml(store.statusTip)}</div>
           <div class="filter-row">
             <div>
-              <button class="fbtn ${store.ui.filter === 'all' ? 'active' : ''}" data-act="f-all">全部(${store.keywords.length})</button>
-              <button class="fbtn ${store.ui.filter === 'hit' ? 'active' : ''}" data-act="f-hit">命中</button>
-              <button class="fbtn ${store.ui.filter === 'miss' ? 'active' : ''}" data-act="f-miss">未命中</button>
+              <button class="fbtn ${store.ui.filter === 'all' ? 'active' : ''}" id="rbhlFAll" data-act="f-all">全部(${store.keywords.length})</button>
+              <button class="fbtn ${store.ui.filter === 'hit' ? 'active' : ''}" id="rbhlFHit" data-act="f-hit">命中(${hitKws})</button>
+              <button class="fbtn ${store.ui.filter === 'miss' ? 'active' : ''}" id="rbhlFMiss" data-act="f-miss">未命中(${missKws})</button>
             </div>
             <div style="display:flex;gap:3px;">
               <button class="sub-btn" style="padding:2px 5px;font-size:10.5px;" data-act="copy-hit" title="复制已命中词条">复命中</button>
               <button class="sub-btn" style="padding:2px 5px;font-size:10.5px;" data-act="copy-miss" title="复制未命中词条">复未中</button>
             </div>
           </div>
-          <div class="kw-list">${listHtml}</div>
+          <div class="kw-list">
+            ${listHtml}
+            <div class="empty ${visibleRows > 0 ? 'is-hidden' : ''}" id="rbhlEmpty">${store.keywords.length ? '当前筛选下无词条' : '粘贴多个中文关键词（支持空格/换行/顿号），实时预览无碎词'}</div>
+          </div>
         `;
       } else if (store.ui.tab === 'presets') {
         const pHtml = store.presets.length
@@ -1390,7 +1596,7 @@
             <input type="text" id="rbhlPresetName" placeholder="输入预设名称（保存当前词单）" style="flex:1;border:1px solid #cbd5e1;border-radius:8px;padding:6px 8px;font-size:12px;">
             <button class="glass-btn" style="flex:0 0 auto;" data-act="preset-save">保存</button>
           </div>
-          ${store.statusTip ? `<div class="tip">${escHtml(store.statusTip)}</div>` : ''}
+          <div class="tip" id="rbhlTip" style="display:${store.statusTip ? 'block' : 'none'};">${escHtml(store.statusTip)}</div>
           <div class="kw-list">${pHtml}</div>
         `;
       } else {
@@ -1404,17 +1610,27 @@
           ? '请按 Alt/Ctrl/Shift (Esc清空)...'
           : (store.settings.gateKeys.length ? store.settings.gateKeys.join('+') : '无（直接划词）');
         bodyHtml = `
-          <div class="set-row"><span>空格自动拆分多词</span><input type="checkbox" data-set="splitBySpace" ${store.settings.splitBySpace ? 'checked' : ''}></div>
+          <div class="set-row">
+            <span>批量导入拆词方式</span>
+            <select data-set="importMode">
+              <option value="auto" ${store.settings.importMode !== 'line' ? 'selected' : ''}>自动拆词（空格/换行/顿号）</option>
+              <option value="line" ${store.settings.importMode === 'line' ? 'selected' : ''}>仅按行拆词（保留行内空格）</option>
+            </select>
+          </div>
+          <div class="set-row"><span>导入最小字数（防碎词: ${store.settings.minImportLen}）</span><input type="range" min="1" max="4" value="${store.settings.minImportLen}" data-set="minImportLen" style="width:76px;"></div>
+          <div class="set-row"><span>仅亮数据区（跳过菜单/表头/按钮）</span><input type="checkbox" data-set="skipUiChrome" ${store.settings.skipUiChrome ? 'checked' : ''}></div>
+          <div class="set-row"><span>数字/英文自动边界（防误亮）</span><input type="checkbox" data-set="autoAsciiBoundary" ${store.settings.autoAsciiBoundary ? 'checked' : ''}></div>
           <div class="set-row"><span>智能数字/千分位容错</span><input type="checkbox" data-set="smartNumber" ${store.settings.smartNumber ? 'checked' : ''}></div>
-          <div class="set-row"><span>整词匹配 (Whole Word)</span><input type="checkbox" data-set="wholeWord" ${store.settings.wholeWord ? 'checked' : ''}></div>
+          <div class="set-row"><span>全词严格匹配 (Whole Word)</span><input type="checkbox" data-set="wholeWord" ${store.settings.wholeWord ? 'checked' : ''}></div>
           <div class="set-row"><span>区分大小写 (Case)</span><input type="checkbox" data-set="caseSensitive" ${store.settings.caseSensitive ? 'checked' : ''}></div>
+          <div class="set-row"><span>启用网页划词临时高亮</span><input type="checkbox" data-set="enableSelectionHighlight" ${store.settings.enableSelectionHighlight ? 'checked' : ''}></div>
+          <div class="set-row"><span>连续划词自动加词（需开上项）</span><input type="checkbox" data-set="autoPinSelection" ${store.settings.autoPinSelection ? 'checked' : ''}></div>
           <div class="set-row"><span>右侧滚动条彩色标尺</span><input type="checkbox" data-set="scrollMarkers" ${store.settings.scrollMarkers ? 'checked' : ''}></div>
-          <div class="set-row"><span>划词最小字数 (${store.settings.minLength})</span><input type="range" min="1" max="10" value="${store.settings.minLength}" data-set="minLength" style="width:95px;"></div>
           <div class="set-row"><span>划词触发修饰键</span><button class="sub-btn" data-act="record-gate">${escHtml(gateLabel)}</button></div>
           <div class="set-row"><span>标尺防抖 (ms)</span><input type="number" min="0" max="2000" value="${store.settings.markerDebounce}" data-set="markerDebounce" style="width:72px;"></div>
           <div style="font-size:11px;color:#475569;margin-top:2px;">划词配色 JSON（亮色 / 暗色）</div>
-          <textarea class="kw-ta" id="rbhlStyleLight" style="min-height:44px;font-size:11px;font-family:monospace;">${escHtml(JSON.stringify(store.settings.selStyleLight))}</textarea>
-          <textarea class="kw-ta" id="rbhlStyleDark" style="min-height:44px;font-size:11px;font-family:monospace;">${escHtml(JSON.stringify(store.settings.selStyleDark))}</textarea>
+          <textarea class="kw-ta" id="rbhlStyleLight" style="min-height:42px;font-size:11px;font-family:monospace;">${escHtml(JSON.stringify(store.settings.selStyleLight))}</textarea>
+          <textarea class="kw-ta" id="rbhlStyleDark" style="min-height:42px;font-size:11px;font-family:monospace;">${escHtml(JSON.stringify(store.settings.selStyleDark))}</textarea>
           <button class="sub-btn" data-act="save-styles">应用自定义配色 JSON</button>
           <div style="font-size:11.5px;font-weight:700;color:#0f172a;margin-top:4px;">已启用白名单 (${wl.length})</div>
           <div style="display:flex;gap:6px;">
@@ -1447,9 +1663,16 @@
       `;
       const panelEl = shadowRoot.getElementById('rbhlPanel');
       if (panelEl) applyPos(panelEl);
+      if (store.ui.tab === 'main' && draftVal) updateImportPreview();
     }
 
     function bindBoxEvents(box) {
+      box.addEventListener('input', (e) => {
+        if (e.target && e.target.id === 'rbhlInput') {
+          updateImportPreview();
+        }
+      });
+
       box.addEventListener('click', (e) => {
         const target = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
         if (!target) return;
@@ -1465,30 +1688,62 @@
           store.ui.tab = 'presets'; saveUi(); renderPanel();
         } else if (act === 'tab-settings') {
           store.ui.tab = 'settings'; saveUi(); renderPanel();
+        } else if (act === 'toggle-chrome') {
+          store.settings.skipUiChrome = !store.settings.skipUiChrome;
+          saveSettings();
+          renderPanel();
+          recalcHighlights();
+          setTip(store.settings.skipUiChrome ? '已开启：仅亮数据区（跳过菜单/表头/按钮）' : '已关闭：扫描整页所有区域');
         } else if (act === 'toggle-sync') {
           store.settings.crossTabSync = !store.settings.crossTabSync;
           saveSettings();
+          renderPanel();
           setTip(store.settings.crossTabSync ? '已开启跨标签页双屏同步' : '已关闭跨页同步');
-          renderPanel();
-        } else if (act === 'toggle-autopin') {
-          store.settings.autoPinSelection = !store.settings.autoPinSelection;
-          saveSettings();
-          setTip(store.settings.autoPinSelection ? '连续划词将自动累加多色高亮' : '已切回单次临时划词');
-          renderPanel();
         } else if (act === 'toggle-row') {
           store.settings.rowHighlight = !store.settings.rowHighlight;
           saveSettings();
+          renderPanel();
           recalcHighlights();
+        } else if (act === 'toggle-import-mode') {
+          store.settings.importMode = store.settings.importMode === 'line' ? 'auto' : 'line';
+          saveSettings();
+          const btn = shadowRoot.getElementById('rbhlModeBtn');
+          if (btn) btn.textContent = store.settings.importMode === 'line' ? '仅按行' : '自动拆词';
+          updateImportPreview();
         } else if (act === 'add-kws') {
           const ta = shadowRoot.getElementById('rbhlInput');
           if (!ta || !ta.value.trim()) return;
-          const n = addKeywordsBatch(ta.value, false);
-          ta.value = '';
-          setTip(n > 0 ? `已添加 ${n} 个高亮词` : '关键词已存在或为空');
+          const res = addKeywordsBatch(ta.value, false);
+          if (res.added > 0) {
+            ta.value = '';
+            updateImportPreview();
+            const extra = (res.filtered > 0 || res.dup > 0)
+              ? `（滤除碎词 ${res.filtered} / 去重 ${res.dup}）`
+              : '';
+            setTip(`已导入 ${res.added} 个高亮词${extra}`);
+          } else {
+            setTip(`未导入新词（滤除碎词 ${res.filtered} / 重复 ${res.dup}）`);
+          }
+        } else if (act === 'undo-import') {
+          if (!store.lastAddedIds.length) return;
+          const undoSet = new Set(store.lastAddedIds);
+          const before = store.keywords.length;
+          store.keywords = store.keywords.filter((k) => !undoSet.has(k.id));
+          const removed = before - store.keywords.length;
+          store.lastAddedIds = [];
+          saveKeywords();
+          renderPanel();
+          recalcHighlights();
+          broadcastSync({ kind: 'keywords', keywords: store.keywords });
+          setTip(`已撤销上次导入的 ${removed} 个词`);
         } else if (act === 'clear-kws') {
+          if (!store.keywords.length && !store.selText) return;
+          if (store.keywords.length > 3 && !confirm(`确定清空当前全部 ${store.keywords.length} 个词条？`)) return;
           store.keywords = [];
+          store.lastAddedIds = [];
           store.selText = '';
           saveKeywords();
+          renderPanel();
           recalcHighlights();
           broadcastSync({ kind: 'keywords', keywords: [] });
         } else if (act === 'f-all' || act === 'f-hit' || act === 'f-miss') {
@@ -1511,6 +1766,8 @@
           if (act === 'kw-color') {
             store.keywords[idx].colorIdx = (store.keywords[idx].colorIdx + 1) % 10;
             saveKeywords();
+            const dot = row.querySelector('.dot');
+            if (dot) dot.style.background = getPalette()[store.keywords[idx].colorIdx % 10].dot;
             recalcHighlights();
           } else if (act === 'kw-prev') {
             stepKeyword(id, -1);
@@ -1519,10 +1776,13 @@
           } else if (act === 'kw-toggle') {
             store.keywords[idx].enabled = !store.keywords[idx].enabled;
             saveKeywords();
+            renderPanel();
             recalcHighlights();
           } else if (act === 'kw-del') {
             store.keywords.splice(idx, 1);
+            store.lastAddedIds = store.lastAddedIds.filter((x) => x !== id);
             saveKeywords();
+            renderPanel();
             recalcHighlights();
             broadcastSync({ kind: 'keywords', keywords: store.keywords });
           }
@@ -1538,8 +1798,8 @@
           });
           savePresets();
           if (inp) inp.value = '';
-          setTip('已保存预设：' + name);
           renderPanel();
+          setTip('已保存预设：' + name);
         } else if (act === 'preset-load' || act === 'preset-del') {
           const row = target.closest('[data-pid]');
           const pid = row && row.getAttribute('data-pid');
@@ -1553,8 +1813,10 @@
               colorIdx: i % 10,
               enabled: true
             }));
+            store.lastAddedIds = [];
             saveKeywords();
             store.ui.tab = 'main';
+            renderPanel();
             recalcHighlights();
             broadcastSync({ kind: 'keywords', keywords: store.keywords });
             setTip('已加载预设：' + p.name);
@@ -1568,12 +1830,12 @@
           renderPanel();
         } else if (act === 'wl-add-path') {
           activeRule = addWhitelistRule('path');
-          setTip('已锁定当前页面路径');
           renderPanel();
+          setTip('已锁定当前页面路径');
         } else if (act === 'wl-add-host') {
           activeRule = addWhitelistRule('host');
-          setTip('已锁定当前整个网站');
           renderPanel();
+          setTip('已锁定当前整个网站');
         } else if (act === 'wl-del') {
           const row = target.closest('[data-wid]');
           const wid = row && row.getAttribute('data-wid');
@@ -1599,22 +1861,29 @@
         } else if (act === 'reset-settings') {
           if (confirm('恢复所有高亮规则为默认设置？（不影响白名单和已保存预设）')) {
             store.settings = defaultSettings();
+            store.selText = '';
             saveSettings();
             injectHighlightStyles();
-            recalcHighlights();
             renderPanel();
+            recalcHighlights();
           }
         }
       });
 
+      // Enter 正常换行，Ctrl + Enter 快捷批量导入
       box.addEventListener('keydown', (e) => {
-        if (e.target && e.target.id === 'rbhlInput' && e.key === 'Enter' && !e.shiftKey) {
+        if (e.target && e.target.id === 'rbhlInput' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
           const val = e.target.value;
           if (val.trim()) {
-            const n = addKeywordsBatch(val, false);
-            e.target.value = '';
-            setTip(n > 0 ? `已添加 ${n} 个高亮词` : '关键词已存在');
+            const res = addKeywordsBatch(val, false);
+            if (res.added > 0) {
+              e.target.value = '';
+              updateImportPreview();
+              setTip(`已导入 ${res.added} 个高亮词`);
+            } else {
+              setTip(`未导入新词（滤除碎词 ${res.filtered} / 重复 ${res.dup}）`);
+            }
           }
         }
       });
@@ -1625,12 +1894,20 @@
         if (!key) return;
         if (el.type === 'checkbox') {
           store.settings[key] = el.checked;
+          if (key === 'enableSelectionHighlight' && !el.checked) {
+            store.selText = '';
+            store.pinCandidate = '';
+            store.pinPos = null;
+            renderPinButton();
+          }
         } else if (el.type === 'range' || el.type === 'number') {
           store.settings[key] = Number(el.value) || 0;
+        } else {
+          store.settings[key] = el.value;
         }
         saveSettings();
-        recalcHighlights();
         renderPanel();
+        recalcHighlights();
       });
 
       box.addEventListener('pointerdown', (e) => {
@@ -1684,11 +1961,11 @@
       saveUi();
       renderPanel();
     });
-    safeRegisterMenu('🔗 开启 / 关闭跨页双屏同步', () => {
-      store.settings.crossTabSync = !store.settings.crossTabSync;
+    safeRegisterMenu('🛡 切换仅亮数据区（防菜单/按钮误亮）', () => {
+      store.settings.skipUiChrome = !store.settings.skipUiChrome;
       saveSettings();
-      setTip(store.settings.crossTabSync ? '已开启跨页双屏同步' : '已关闭跨页同步');
       renderPanel();
+      recalcHighlights();
     });
     safeRegisterMenu('🚫 移除当前生效位置（关闭高亮）', () => {
       if (confirm('确定将当前位置移出高亮白名单并关闭？')) {
